@@ -198,7 +198,7 @@ publishing:
         load_dict_from_module = dicts.load_dict_from_module
 
         def fake_load_dict_from_module(module:ModuleType, filename:str, content_label:str = "") -> dict[str, Any]:
-            if filename in {"categories.yaml", "categories_old.yaml"}:
+            if filename in {"categories.yaml"}:
                 return {}
             return load_dict_from_module(module, filename, content_label)
 

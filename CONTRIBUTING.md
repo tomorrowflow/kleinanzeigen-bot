@@ -87,6 +87,22 @@ This section provides quick reference commands for common development tasks. See
     - Add unit tests for new components
     - Add integration tests for external dependencies
 
+### KasmVNC Docker updates
+
+`Update KasmVNC` checks upstream daily and maintains one PR from `chore/update-kasmvnc` to `main`.
+The Dockerfile pins the version, upstream download URLs and SHA-256 checksums for both AMD64 and ARM64.
+Missing or ambiguous assets, changed same-version assets and downgrades stop the update without changing the pins.
+
+`Merge KasmVNC update` automatically merges eligible updates after the full PR `Build` succeeds for the current head,
+all reported checks finish successfully, and the required review is approved. It runs after `Build` and retries hourly
+for later reviews or checks. It accepts only pin changes from the existing dependency updater App, shares a lock with
+the updater, and merges with an expected commit SHA. A newer release updates the same PR and requires fresh checks;
+an already merged update is followed by a new PR. Repository review requirements are never bypassed.
+
+Both workflows reuse `DEPS_UPDATER_CLIENT_ID` and `DEPS_UPDATER_PRIVATE_KEY`. They run only in the upstream repository
+after these workflow files are merged to `main`. The existing publication policy applies: `main` publishes `preview`,
+and `release` publishes `latest`. Neither workflow updates running containers or promotes `main` to `release`.
+
 ### Commit Messages
 
 Use clear, descriptive commit messages that explain:
@@ -179,6 +195,17 @@ All Python files must start with SPDX license headers:
 - Use `Any` from `typing` for complex types
 - Use `Final` for constants
 - Use `cast()` when type checker needs help
+
+### In-Page JavaScript
+
+Scripts the bot runs in the page (`web_execute`, `Element.apply`) live in `src/kleinanzeigen_bot/resources/js/`, except one-liners such as `document.referrer`.
+
+- Each file holds one parenthesized function expression, starts with the SPDX header (as `//` comments) and `// @ts-check`, and declares its parameter and return types with JSDoc.
+- Call it through `kleinanzeigen_bot.utils.page_scripts`: `call(name, *args)` for `web_execute`, `function(name, *bound)` for `Element.apply`. Arguments are passed as JSON; never splice values into script text.
+- `pdm run lint` runs `deno lint`, `deno fmt --check` and `deno check` (TypeScript checker with DOM types); `pdm run format` runs `deno fmt`.
+- Scripts must pass all checks without suppressions: no `@ts-expect-error`, `@ts-ignore`, `@ts-nocheck` or `deno-lint-ignore`
+  (`tests/unit/test_page_scripts.py` enforces this).
+  A JSDoc cast such as `/** @type {NodeListOf<HTMLButtonElement>} */ (...)` is only allowed where the selector or the preceding code proves the type.
 
 ### Documentation
 
@@ -339,6 +366,6 @@ See the [LICENSE.txt](LICENSE.txt) file for our project's licensing. All source 
 - For every user-facing message, a **German translation** must be added to `src/kleinanzeigen_bot/resources/translations.de.yaml`.
 - Log messages are auto-translated by `TranslatingLogger`; do not wrap `LOG.*`/`logger.*` message strings with `_()`.
 - Non-log user-facing strings (e.g., `print`, `ainput`, exceptions, validation messages) should use `_()`.
-- Use the translation system for all output—**never hardcode German or other languages** in the code.
+- Use the translation system for all output—**never hardcode German or other languages** in the code. The one exception is the CLI help text (`help_text()` in `cli.py`), which keeps a complete English and a complete German text block; add new commands and options to both blocks instead of using `_()`.
 - If you add or change a user-facing message, update the translation file and ensure that translation completeness tests pass (`tests/unit/test_translations.py`).
 - Review the translation guidelines and patterns in the codebase for correct usage.

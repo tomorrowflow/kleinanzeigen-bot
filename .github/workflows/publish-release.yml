@@ -27,10 +27,9 @@ jobs:
       contents: write
 
     steps:
-    - name: "Show: GitHub context"
-      env:
-        GITHUB_CONTEXT: ${{ toJSON(github) }}
-      run: printf '%s\n' "$GITHUB_CONTEXT"
+    - name: "Show: GitHub event"
+      # Read from disk to avoid Linux's per-environment-variable size limit.
+      run: python -m json.tool "$GITHUB_EVENT_PATH"
 
 
     - name: "Show: environment variables"
@@ -38,7 +37,7 @@ jobs:
 
 
     - name: Generate GitHub Access Token
-      uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
       # https://github.com/actions/create-github-app-token
       id: generate_token
       # see https://github.com/peter-evans/create-pull-request/blob/main/docs/concepts-guidelines.md#authenticating-with-github-app-generated-tokens

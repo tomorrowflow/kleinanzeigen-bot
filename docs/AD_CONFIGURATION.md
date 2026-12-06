@@ -22,7 +22,17 @@ kleinanzeigen-bot download --ads=new
 
 # Download specific ads by ID
 kleinanzeigen-bot download --ads=1,2,3
+
+# Import online drafts (e.g. started in the mobile app)
+kleinanzeigen-bot download --ads=drafts
 ```
+
+### Importing online drafts
+
+`download --ads=drafts` saves each draft from your account to `drafts/<draft-id>/ad_<draft-id>.yaml.draft` inside the download directory, together with its photos.
+Drafts are often incomplete (for example, without a price), so the `.yaml.draft` extension keeps them out of the default `ad_files` patterns and they are saved with `active: false`.
+To publish a draft, complete the file, rename it to `.yaml`, set `active: true` and run `publish`.
+A draft that was imported before is skipped, so your local changes are kept. The draft itself stays in your online account.
 
 For full JSON schema with IDE autocompletion support, see:
 
@@ -39,6 +49,17 @@ Full documentation for `config.yaml` including all options, timeouts, browser se
 ### Basic Ad Properties
 
 Description values can be multiline. See <https://yaml-multiline.info/> for YAML syntax examples.
+
+#### `active`
+
+`active: false` tells the bot to leave this ad file alone. It does not say whether the ad is online.
+
+- Selector keywords (`--ads=all`, `due`, `new`, `changed`) skip inactive ads.
+- `publish` and `update` also skip inactive ads when they are named by ID.
+- `delete`, `extend`, `reserve` and `activate` act on ads that are already online, so an ad named explicitly by ID (e.g. `--ads=1,2,3`) is processed even if `active: false`.
+- `download` ignores the flag and sets it according to the ad's state on the website.
+- `sync-status` never changes the flag; it records the ad's state on the website in [`online_state`](#auto-managed-fields) instead.
+- `after_delete: DISABLE` sets `active: false` after a successful delete.
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/Second-Hand-Friends/kleinanzeigen-bot/main/schemas/ad.schema.json
@@ -89,9 +110,19 @@ category: "Elektronik > Notebooks"
 # Custom category name (defined in config.yaml)
 category: "Verschenken & Tauschen > Tauschen"
 
+# Category names that are not listed in categories.yaml are looked up on Kleinanzeigen while publishing
+# (the resulting ID is logged, use it in the ad file to skip the lookup)
+category: "Elektronik > Smartphones > Andere Marke"
+
 # Category ID
 category: 161/278
+
+# Category ID with attribute levels (e.g. platform below PlayStation);
+# the bot lists the available values if a level is missing
+category: 161/227/playstation/playstation_4
 ```
+
+While publishing, the bot reads the current category names from Kleinanzeigen and selects them by ID. A category that Kleinanzeigen renamed therefore keeps working as long as its ID stays valid; the names in `categories.yaml` only serve as convenient aliases.
 
 ### Price and Price Type
 
@@ -225,6 +256,31 @@ You can configure `auto_price_reduction` once under `ad_defaults` in `config.yam
 ### Special Attributes
 
 Special attributes are category-specific key/value pairs. Use the download command to inspect existing ads in your category and reuse the keys you see under `special_attributes`.
+
+To list the fields of a category before you publish, including which ones are required and which values they accept, use the read-only `fields` command. It logs in, opens the ad form, selects the category and prints one JSON object per field without submitting anything:
+
+```bash
+kleinanzeigen-bot fields --category=210/217/zubehoer
+```
+
+```json
+[
+  {
+    "key": "fahrraeder.type",
+    "attribute": "type_s",
+    "label": "Typ",
+    "required": true,
+    "preset": "",
+    "options": [{"value": "city", "label": "Cityräder"}]
+  }
+]
+```
+
+`attribute` is the key to use under `special_attributes`, `preset` is the value the category preselects, and `options` lists the selectable labels with their API values (empty when they cannot be read). `--category` accepts a numeric category path or a name from `categories.yaml`.
+
+Fields that are not a dropdown or radio group, such as the condition (`condition_s`), come back with `options: []`, so the command does not list their valid values. For those, take the values from a downloaded ad (see the condition values below). If the API value of a dropdown option cannot be read, its `value` is empty and only the `label` is known.
+
+If publishing fails with a form validation error, the message names the field key next to its label, for example `Typ [fahrraeder.type]: Bitte gib einen Wert ein.`
 
 For condition values, use the API values from downloaded ads instead of translated display labels.
 Common API values are `new`, `like_new`, `ok`, `alright`, and `defect` (for example API `like_new` corresponds to the German UI label `Sehr Gut`), but available values can vary by category.
@@ -361,11 +417,26 @@ id:  # The ID assigned by kleinanzeigen.de
 created_on:  # ISO timestamp when the ad was first published
 updated_on:  # ISO timestamp when the ad was last published
 content_hash:  # Hash of the ad content, used to detect changes
+images_hash:  # Fingerprint of the image files (content and order) as of the last successful publish/update
 repost_count:  # How often the ad has been (re)published; used for automatic price reductions
 price_reduction_count:  # Auto-managed reduction cycle counter (starts at 0); used with price to recompute effective reduced price
+online_state:  # State of the ad on kleinanzeigen.de as of the last sync-status run (e.g. active, paused = reserved, inactive)
+expires_on:  # Expiry date of the ad on kleinanzeigen.de as of the last sync-status run (e.g. 2024-12-25)
 ```
 
 `price_reduction_count` is maintained by the bot after successful runs and should not be edited manually.
+
+`images_hash` is written after every successful `publish` and `update`. It is a SHA-256 over the content of the image files in
+their configured order, so renaming or moving a file keeps it, while replacing a file's content, reordering, adding, or removing
+images changes it. `update` uses it to keep the images that are already online when they did not change, instead of removing and
+uploading all of them again. It re-uploads all images when the field is missing (e.g. ad files from older versions), when the
+images changed, or when the number of images shown in the edit form differs from the configured number. `publish` always uploads
+all images. The field is not part of `content_hash`, and a re-download drops it.
+
+`online_state` and `expires_on` are written only by `kleinanzeigen-bot sync-status`. They are a snapshot of the website at the time of
+that run (other commands such as `publish`, `extend` or `reserve` do not update them), so run `sync-status` again to refresh them.
+A re-download keeps them when `download.preserve_local_settings` is enabled (the default); otherwise it drops them.
+Both fields are informational: they are not part of `content_hash`, so updating them never makes an ad count as changed.
 
 ## Complete Example
 

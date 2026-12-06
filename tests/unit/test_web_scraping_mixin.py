@@ -13,12 +13,14 @@ import time
 import zipfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NoReturn, Protocol, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, Mock, mock_open, patch
 
 import nodriver
 import psutil
 import pytest
+from nodriver import cdp
 from nodriver.core.connection import ProtocolException
 from nodriver.core.element import Element
 from nodriver.core.tab import Tab as Page
@@ -26,7 +28,8 @@ from nodriver.core.tab import Tab as Page
 from kleinanzeigen_bot.model.config_model import Config
 from kleinanzeigen_bot.utils import browser_diagnostics, files, loggers
 from kleinanzeigen_bot.utils.browser_diagnostics import _format_url_host, _is_admin, _is_linux_container_without_sys_ptrace  # noqa: PLC2701
-from kleinanzeigen_bot.utils.web_scraping_mixin import By, Is, WebScrapingMixin, _allocate_selector_group_budgets  # noqa: PLC2701
+from kleinanzeigen_bot.utils.exceptions import PageScriptError
+from kleinanzeigen_bot.utils.web_scraping_mixin import MIN_VIEWPORT_WIDTH, By, Is, WebScrapingMixin, _allocate_selector_group_budgets  # noqa: PLC2701
 
 
 class ConfigProtocol(Protocol):
@@ -213,12 +216,10 @@ class TestWebScrapingErrorHandling:
     @pytest.mark.asyncio
     async def test_web_input_clear_failure(self, web_scraper:WebScrapingMixin, mock_page:TrulyAwaitableMockPage) -> None:
         """Test input clear failure in web_input."""
-        # Create a mock element whose _tab.send raises an error (simulating CDP failure)
+        # The page script that clears the input fails
         mock_element = AsyncMock(spec = Element)
-        mock_tab = AsyncMock()
-        mock_tab.send.side_effect = Exception("Cannot clear input")
-        mock_element._tab = mock_tab  # noqa: SLF001
         mock_page.query_selector.return_value = mock_element
+        web_scraper.web_apply = AsyncMock(side_effect = Exception("Cannot clear input"))  # type: ignore[method-assign]
         web_scraper.web_sleep = AsyncMock()  # type: ignore[method-assign]
 
         # Test input clear failure
@@ -231,8 +232,8 @@ class TestWebScrapingErrorHandling:
         input_field = AsyncMock(spec = Element)
         input_field.attrs = {}
         input_field.send_keys = AsyncMock()
-        # apply is called once for verification: reads back the input value
-        input_field.apply = AsyncMock(return_value = "Option")
+        # the page script runs once for verification: reads back the input value
+        web_scraper.web_apply = AsyncMock(return_value = "Option")  # type: ignore[method-assign]
 
         # No aria-controls → first web_find returns input; second web_find for listbox also fails
         web_scraper.web_find = AsyncMock(side_effect = [input_field, TimeoutError("no listbox")])  # type: ignore[method-assign]
@@ -255,7 +256,7 @@ class TestWebScrapingErrorHandling:
         input_field.send_keys = AsyncMock()
 
         dropdown_elem = AsyncMock(spec = Element)
-        dropdown_elem.apply = AsyncMock(return_value = True)
+        web_scraper.web_apply = AsyncMock(return_value = True)  # type: ignore[method-assign]
 
         web_scraper.web_find = AsyncMock(side_effect = [input_field, dropdown_elem])  # type: ignore[method-assign]
         web_scraper.web_sleep = AsyncMock()  # type: ignore[method-assign]
@@ -266,7 +267,7 @@ class TestWebScrapingErrorHandling:
         assert result is dropdown_elem
         web_scraper._clear_input.assert_awaited_once_with(input_field)
         input_field.send_keys.assert_awaited_once_with("Visible Label")
-        dropdown_elem.apply.assert_awaited_once()
+        web_scraper.web_apply.assert_awaited_once_with(dropdown_elem, ANY)
         assert web_scraper.web_sleep.await_count == 2
 
     @pytest.mark.asyncio
@@ -287,12 +288,11 @@ class TestWebScrapingErrorHandling:
         input_field = AsyncMock(spec = Element)
         input_field.attrs = {"aria-controls": "dropdown-id"} if has_aria_controls else {}
         input_field.send_keys = AsyncMock()
-        # apply is called once for verification: reads back a mismatching value
-        input_field.apply = AsyncMock(side_effect = ["Wrong Value"])
+        # page scripts: the dropdown finds no matching <li> (only with a dropdown), then the verification reads a mismatching value
+        web_scraper.web_apply = AsyncMock(side_effect = [False, "Wrong Value"] if has_aria_controls else ["Wrong Value"])  # type: ignore[method-assign]
 
         if has_aria_controls:
             dropdown_elem = AsyncMock(spec = Element)
-            dropdown_elem.apply = AsyncMock(return_value = False)
             web_find_results:list[Any] = [input_field, dropdown_elem]
         else:
             web_find_results = [input_field, second_find_result]
@@ -311,11 +311,10 @@ class TestWebScrapingErrorHandling:
         input_field = AsyncMock(spec = Element)
         input_field.attrs = {"aria-controls": "dropdown-id"}
         input_field.send_keys = AsyncMock()
-        # apply is called for verification: reads back the matching value
-        input_field.apply = AsyncMock(side_effect = ["Expected Value"])
+        # page scripts: no matching <li>, then the verification reads back the matching value
+        web_scraper.web_apply = AsyncMock(side_effect = [False, "Expected Value"])  # type: ignore[method-assign]
 
         dropdown_elem = AsyncMock(spec = Element)
-        dropdown_elem.apply = AsyncMock(return_value = False)
 
         web_scraper.web_find = AsyncMock(side_effect = [input_field, dropdown_elem])  # type: ignore[method-assign]
         web_scraper.web_sleep = AsyncMock()  # type: ignore[method-assign]
@@ -342,7 +341,7 @@ class TestWebScrapingErrorHandling:
         input_field.send_keys = AsyncMock()
 
         dropdown_elem = AsyncMock(spec = Element)
-        dropdown_elem.apply = AsyncMock(return_value = True)
+        web_scraper.web_apply = AsyncMock(return_value = True)  # type: ignore[method-assign]
 
         web_scraper.web_find = AsyncMock(side_effect = [input_field, dropdown_elem])  # type: ignore[method-assign]
         web_scraper.web_sleep = AsyncMock()  # type: ignore[method-assign]
@@ -356,7 +355,7 @@ class TestWebScrapingErrorHandling:
     async def test_web_select_by_value(self, web_scraper:WebScrapingMixin) -> None:
         """Test web_select successfully matches by option value."""
         select_elem = AsyncMock(spec = Element)
-        select_elem.apply = AsyncMock()
+        web_scraper.web_apply = AsyncMock()  # type: ignore[method-assign]
 
         web_scraper.web_check = AsyncMock(return_value = True)  # type: ignore[method-assign]
         web_scraper.web_await = AsyncMock(return_value = True)  # type: ignore[method-assign]
@@ -366,15 +365,16 @@ class TestWebScrapingErrorHandling:
         result = await web_scraper.web_select(By.ID, "select-id", "option-value")
 
         assert result is select_elem
-        select_elem.apply.assert_awaited_once()
+        web_scraper.web_apply.assert_awaited_once_with(select_elem, ANY)
         web_scraper.web_sleep.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_web_select_raises_on_missing_option(self, web_scraper:WebScrapingMixin) -> None:
         """Test web_select raises TimeoutError when option not found."""
         select_elem = AsyncMock(spec = Element)
-        # Simulate JS throwing an error when option not found
-        select_elem.apply = AsyncMock(side_effect = Exception("Option not found by value or displayed text: missing"))
+        # Simulate the page script throwing when the option is not found
+        script_error = PageScriptError("Error: Option not found by value or displayed text: missing")
+        web_scraper.web_apply = AsyncMock(side_effect = script_error)  # type: ignore[method-assign]
 
         web_scraper.web_check = AsyncMock(return_value = True)  # type: ignore[method-assign]
         web_scraper.web_await = AsyncMock(return_value = True)  # type: ignore[method-assign]
@@ -382,6 +382,43 @@ class TestWebScrapingErrorHandling:
 
         with pytest.raises(TimeoutError, match = "Option not found by value or displayed text"):
             await web_scraper.web_select(By.ID, "select-id", "missing-option")
+
+    @pytest.mark.asyncio
+    async def test_web_apply_returns_script_value(self, web_scraper:WebScrapingMixin) -> None:
+        """web_apply returns the value of the function called with the element."""
+        element = MagicMock(spec = Element)
+        element.backend_node_id = 7
+        element.tab = MagicMock()
+        element.tab.send = AsyncMock(side_effect = [
+            cdp.runtime.RemoteObject(type_ = "object", object_id = cdp.runtime.RemoteObjectId("node-7")),
+            (cdp.runtime.RemoteObject(type_ = "string", value = "hello"), None),
+        ])
+
+        assert await web_scraper.web_apply(element, "(elem) => 'hello'") == "hello"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("thrown", "expected"),
+        [
+            pytest.param(cdp.runtime.RemoteObject(type_ = "object", subtype = "error", description = "Error: boom"), "Error: boom", id = "error-object"),
+            pytest.param(None, "Uncaught", id = "no-error-object"),
+        ],
+    )
+    async def test_web_apply_raises_when_script_throws(
+        self, web_scraper:WebScrapingMixin, thrown:cdp.runtime.RemoteObject | None, expected:str
+    ) -> None:
+        """A script exception must not be swallowed the way Element.apply does."""
+        element = MagicMock(spec = Element)
+        element.backend_node_id = 7
+        element.tab = MagicMock()
+        details = cdp.runtime.ExceptionDetails(exception_id = 1, text = "Uncaught", line_number = 0, column_number = 0, exception = thrown)
+        element.tab.send = AsyncMock(side_effect = [
+            cdp.runtime.RemoteObject(type_ = "object", object_id = cdp.runtime.RemoteObjectId("node-7")),
+            (cdp.runtime.RemoteObject(type_ = "object", subtype = "error"), details),
+        ])
+
+        with pytest.raises(PageScriptError, match = expected):
+            await web_scraper.web_apply(element, "(elem) => { throw new Error('boom') }")
 
     @pytest.mark.asyncio
     async def test_web_input_success_returns_element(self, web_scraper:WebScrapingMixin, mock_page:TrulyAwaitableMockPage) -> None:
@@ -431,6 +468,7 @@ class TestWebScrapingErrorHandling:
         with (
             patch.object(web_scraper, "web_execute", mock_execute),
             patch.object(web_scraper, "_resize_viewport_after_open", new_callable = AsyncMock),
+            patch.object(web_scraper, "_warn_if_viewport_too_narrow", new_callable = AsyncMock),
         ):
             await web_scraper.web_open("https://example.com", timeout = 1)
 
@@ -473,6 +511,20 @@ class TestWebScrapingErrorHandling:
 
         mock_browser.get.assert_not_awaited()
         mock_execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_web_execute_debug_log_is_capped(
+        self, web_scraper:WebScrapingMixin, mock_page:TrulyAwaitableMockPage, caplog:pytest.LogCaptureFixture,
+    ) -> None:
+        """Huge page data (e.g. Astro props) must not end up verbatim in the debug log."""
+        mock_page.evaluate.return_value = "{" + "x" * 120_000 + "}"
+        with caplog.at_level("DEBUG"):
+            await web_scraper.web_execute("(() => {\n    return document.title;\n})()")
+        messages = [record.getMessage() for record in caplog.records if record.getMessage().startswith("web_execute(")]
+        assert len(messages) == 1
+        assert "\n" not in messages[0]
+        assert len(messages[0]) < 1_000
+        assert "chars)" in messages[0]
 
     @pytest.mark.asyncio
     async def test_web_request_invalid_response(self, web_scraper:WebScrapingMixin, mock_page:TrulyAwaitableMockPage) -> None:
@@ -523,7 +575,7 @@ class TestWebScrapingErrorHandling:
         # Create a mock element that raises an error on attribute check
         mock_element = AsyncMock(spec = Element)
         mock_element.attrs = {}
-        mock_element.apply.side_effect = Exception("Attribute error")
+        web_scraper.web_apply = AsyncMock(side_effect = Exception("Attribute error"))  # type: ignore[method-assign]
         mock_page.query_selector.return_value = mock_element
 
         # Test attribute error
@@ -827,13 +879,77 @@ class TestTimeoutAndRetryHelpers:
     async def test_web_text_first_available_returns_text_and_index(self, web_scraper:WebScrapingMixin) -> None:
         """Text-group helper should return extracted text and the matched selector index."""
         mock_element = AsyncMock(spec = Element)
-        mock_element.apply = AsyncMock(return_value = "dummy-user")
+        web_scraper.web_apply = AsyncMock(return_value = "dummy-user")  # type: ignore[method-assign]
 
         with patch.object(web_scraper, "web_find_first_available", new_callable = AsyncMock, return_value = (mock_element, 1)):
             text, index = await web_scraper.web_text_first_available([(By.ID, "a"), (By.ID, "b")], key = "login_detection")
 
         assert text == "dummy-user"
         assert index == 1
+
+    @pytest.mark.asyncio
+    async def test_web_text_first_available_keeps_empty_visible_text_without_fallback(self, web_scraper:WebScrapingMixin) -> None:
+        """Without the fallback flag an unrendered element still yields empty text (existing behaviour)."""
+        mock_element = AsyncMock(spec = Element)
+        with (
+            patch.object(web_scraper, "web_find_first_available", new_callable = AsyncMock, return_value = (mock_element, 0)),
+            patch.object(web_scraper, "extract_visible_text", new_callable = AsyncMock, return_value = ""),
+            patch.object(web_scraper, "extract_text_content", new_callable = AsyncMock, return_value = "angemeldet als: user@example.com") as text_content,
+        ):
+            text, index = await web_scraper.web_text_first_available([(By.CLASS_NAME, "mr-medium")], key = "login_detection")
+
+        assert not text
+        assert index == 0
+        text_content.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_web_text_first_available_falls_back_to_text_content_when_visible_text_empty(self, web_scraper:WebScrapingMixin) -> None:
+        """Elements inside display:none subtrees have no selection text; textContent must be used instead."""
+        mock_element = AsyncMock(spec = Element)
+        with (
+            patch.object(web_scraper, "web_find_first_available", new_callable = AsyncMock, return_value = (mock_element, 0)),
+            patch.object(web_scraper, "extract_visible_text", new_callable = AsyncMock, return_value = ""),
+            patch.object(web_scraper, "extract_text_content", new_callable = AsyncMock, return_value = "angemeldet als: user@example.com"),
+        ):
+            text, index = await web_scraper.web_text_first_available(
+                [(By.CLASS_NAME, "mr-medium")], key = "login_detection", fallback_to_text_content = True
+            )
+
+        assert text == "angemeldet als: user@example.com"
+        assert index == 0
+
+    @pytest.mark.asyncio
+    async def test_web_text_first_available_prefers_visible_text_over_fallback(self, web_scraper:WebScrapingMixin) -> None:
+        """When visible text is present the fallback must not be consulted."""
+        mock_element = AsyncMock(spec = Element)
+        with (
+            patch.object(web_scraper, "web_find_first_available", new_callable = AsyncMock, return_value = (mock_element, 1)),
+            patch.object(web_scraper, "extract_visible_text", new_callable = AsyncMock, return_value = "dummy-user"),
+            patch.object(web_scraper, "extract_text_content", new_callable = AsyncMock) as text_content,
+        ):
+            text, index = await web_scraper.web_text_first_available(
+                [(By.ID, "a"), (By.ID, "b")], key = "login_detection", fallback_to_text_content = True
+            )
+
+        assert text == "dummy-user"
+        assert index == 1
+        text_content.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_extract_text_content_returns_page_script_result(self, web_scraper:WebScrapingMixin) -> None:
+        """Reading textContent runs in the page and returns the script result as string."""
+        mock_element = AsyncMock(spec = Element)
+        web_scraper.web_apply = AsyncMock(return_value = "angemeldet als: user@example.com")  # type: ignore[method-assign]
+
+        text = await web_scraper.extract_text_content(mock_element)
+
+        assert text == "angemeldet als: user@example.com"
+        web_scraper.web_apply.assert_awaited_once()
+        assert web_scraper.web_apply.await_args is not None
+        assert web_scraper.web_apply.await_args.args[0] is mock_element
+        script = web_scraper.web_apply.await_args.args[1]
+        assert "textContent" in script
+        assert "title" not in script
 
 
 class TestSelectorTimeoutMessages:
@@ -1028,6 +1144,14 @@ class TestSelectorTimeoutMessages:
 
 class TestWebScrapingSessionManagement:
     """Test session management edge cases in WebScrapingMixin."""
+
+    @pytest.mark.asyncio
+    async def test_page_layout_summary_reports_layout_and_never_raises(self, web_scraper:WebScrapingMixin) -> None:
+        cast(Any, web_scraper).web_execute = AsyncMock(return_value = {"astro_islands": 4})
+        assert await web_scraper.page_layout_summary() == {"url": "https://example.com", "astro_islands": 4}
+
+        cast(Any, web_scraper).web_execute = AsyncMock(side_effect = RuntimeError("boom"))
+        assert await web_scraper.page_layout_summary() == {"unavailable": "boom"}
 
     @pytest.mark.asyncio
     async def test_close_browser_session_cleans_up_resources(self) -> None:
@@ -1244,6 +1368,7 @@ class TestWebScrapingSessionManagement:
         stop_mock = scraper.browser.stop = MagicMock()
         wait_mock = AsyncMock()
         scraper._wait_for_browser_process_exit = wait_mock  # type: ignore[method-assign]
+        scraper._quit_browser_gracefully = AsyncMock()  # type: ignore[method-assign]
 
         with patch("kleinanzeigen_bot.utils.web_scraping_mixin.asyncio.subprocess.Process", Process):
             task = asyncio.create_task(scraper.close_browser_session())
@@ -1256,6 +1381,21 @@ class TestWebScrapingSessionManagement:
         wait_mock.assert_not_awaited()
         assert process.killed
         assert scraper.browser is None
+
+    @pytest.mark.asyncio
+    async def test_quit_browser_gracefully_waits_for_exit_even_if_close_fails(self) -> None:
+        """A failing Browser.close must not skip waiting for the process, which is killed after its timeout."""
+        scraper = WebScrapingMixin()
+        browser = MagicMock()
+        browser.send = AsyncMock(side_effect = OSError("connection lost"))
+        wait_mock = AsyncMock()
+        scraper._wait_for_browser_process_exit = wait_mock  # type: ignore[method-assign]
+        process = MagicMock()
+
+        await scraper._quit_browser_gracefully(browser, process)
+
+        browser.send.assert_awaited_once()
+        wait_mock.assert_awaited_once_with(process)
 
     @pytest.mark.asyncio
     async def test_wait_for_browser_process_exit_kills_after_timeout(self) -> None:
@@ -1463,7 +1603,8 @@ class TestWebScrolling:
             call_count["count"] += 1
             return call_count["count"] >= 3
 
-        result:bool = await web_scraper.web_await(condition, timeout = 1.1)
+        with patch("kleinanzeigen_bot.utils.web_scraping_mixin.asyncio.sleep", new_callable = AsyncMock):
+            result:bool = await web_scraper.web_await(condition)
         assert result is True
         assert call_count["count"] >= 3
 
@@ -1660,16 +1801,14 @@ class TestWebScrolling:
 
         async def ticker() -> None:
             while True:
-                await asyncio.sleep(0.001)
+                await asyncio.sleep(0)
                 tick_count[0] += 1
 
-        async def condition() -> bool:
-            raise ProtocolException({"message": "Method not found", "code": -32601})
+        condition = AsyncMock(side_effect = [ProtocolException({"message": "Method not found", "code": -32601}), True])
 
         task = asyncio.create_task(ticker())
         try:
-            with pytest.raises(TimeoutError):
-                await web_scraper.web_await(condition, timeout = 0.2, apply_multiplier = False)
+            assert await web_scraper.web_await(condition) is True
         finally:
             task.cancel()
             task_was_cancelled = False
@@ -1733,15 +1872,11 @@ class TestWebScrolling:
             if call_count["count"] == 2:
                 element = AsyncMock(spec = Element)
                 element.attrs = {}
-
-                async def apply_fn(*a:object, **kw:object) -> bool:
-                    return True
-
-                element.apply = AsyncMock(side_effect = apply_fn)
                 return element
             return None
 
         mock_page.query_selector.side_effect = query_selector
+        web_scraper.web_apply = AsyncMock(return_value = True)  # type: ignore[method-assign]
         result = await web_scraper.web_check(By.ID, "test-id", Is.DISPLAYED, timeout = 1.0)
         assert result is True
         assert call_count["count"] >= 2
@@ -2406,6 +2541,11 @@ class TestWebScrapingBrowserConfiguration:
 
 class TestWebScrapingDiagnostics:
     """Test the diagnose_browser_issues method."""
+
+    @pytest.fixture(autouse = True)
+    def _mock_diagnostic_processes(self, monkeypatch:pytest.MonkeyPatch) -> None:
+        """Isolate diagnostics from host processes; process-specific tests provide their own mocks."""
+        monkeypatch.setattr(psutil, "process_iter", Mock(return_value = []))
 
     @pytest.fixture
     def scraper_with_config(self) -> WebScrapingMixin:
@@ -3498,7 +3638,7 @@ class TestWebSelectButtonCombobox:
     async def test_web_select_button_combobox_selects_matching_option(self, web_scraper:WebScrapingMixin) -> None:
         """Happy path: clicking and selecting a matching option returns the listbox."""
         listbox = AsyncMock(spec = Element)
-        listbox.apply = AsyncMock(return_value = True)
+        web_scraper.web_apply = AsyncMock(return_value = True)  # type: ignore[method-assign]
 
         web_scraper.web_click = AsyncMock()  # type: ignore[method-assign]
         web_scraper.web_find = AsyncMock(return_value = listbox)  # type: ignore[method-assign]
@@ -3511,14 +3651,14 @@ class TestWebSelectButtonCombobox:
         web_scraper.web_find.assert_awaited_once_with(By.ID, "test-combo-menu", timeout = ANY)
         web_scraper.web_sleep.assert_awaited_once()
 
-        js_arg = listbox.apply.call_args[0][0]
+        js_arg = web_scraper.web_apply.call_args[0][1]
         assert json.dumps("Nur Abholung") in js_arg
 
     @pytest.mark.asyncio
     async def test_web_select_button_combobox_raises_when_no_matching_option(self, web_scraper:WebScrapingMixin) -> None:
         """Error path: raises TimeoutError when no matching option is found."""
         listbox = AsyncMock(spec = Element)
-        listbox.apply = AsyncMock(return_value = False)
+        web_scraper.web_apply = AsyncMock(return_value = False)  # type: ignore[method-assign]
 
         web_scraper.web_click = AsyncMock()  # type: ignore[method-assign]
         web_scraper.web_find = AsyncMock(return_value = listbox)  # type: ignore[method-assign]
@@ -3556,3 +3696,131 @@ class TestWebSetInputValue:
 
         with pytest.raises(TimeoutError, match = "TOCTOU"):
             await web_scraper.web_set_input_value("ad-title", "Hello World")
+
+
+class TestViewportWidthWarning:
+    """Unit tests for the minimum-viewport-width detection."""
+
+    @staticmethod
+    def _scraper(url:str = "https://www.kleinanzeigen.de/") -> WebScrapingMixin:
+        """Build a mixin with a stub page on the given URL."""
+        scraper = WebScrapingMixin()
+        scraper.page = cast(Any, SimpleNamespace(url = url))
+        return scraper
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("width", [320, 390, 600, MIN_VIEWPORT_WIDTH - 1])
+    async def test_warns_below_threshold(self, width:int, caplog:pytest.LogCaptureFixture) -> None:
+        """Any width below the breakpoint must produce the warning and report the measured value."""
+        scraper = self._scraper()
+        with (
+            caplog.at_level(logging.WARNING),
+            patch.object(scraper, "web_execute", new_callable = AsyncMock, return_value = width),
+        ):
+            await scraper._warn_if_viewport_too_narrow()
+
+        assert f"only {width} pixels wide" in caplog.text
+        assert scraper._viewport_width_warning_emitted is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("width", [MIN_VIEWPORT_WIDTH, MIN_VIEWPORT_WIDTH + 1, 1366, 1920])
+    async def test_stays_silent_at_or_above_threshold(self, width:int, caplog:pytest.LogCaptureFixture) -> None:
+        """The breakpoint itself is still the desktop layout, so it must not warn."""
+        scraper = self._scraper()
+        with (
+            caplog.at_level(logging.WARNING),
+            patch.object(scraper, "web_execute", new_callable = AsyncMock, return_value = width),
+        ):
+            await scraper._warn_if_viewport_too_narrow()
+
+        assert not caplog.text
+        assert scraper._viewport_width_warning_emitted is False
+
+    @pytest.mark.asyncio
+    async def test_warning_names_cause_and_remedies(self, caplog:pytest.LogCaptureFixture) -> None:
+        """The warning must point at the mobile layout and list every documented remedy."""
+        scraper = self._scraper()
+        with (
+            caplog.at_level(logging.WARNING),
+            patch.object(scraper, "web_execute", new_callable = AsyncMock, return_value = 520),
+        ):
+            await scraper._warn_if_viewport_too_narrow()
+
+        assert "mobile layout" in caplog.text
+        assert "--window-size" in caplog.text
+        assert "humanization.viewport_sizes" in caplog.text
+        assert "Xvnc -geometry" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_warns_only_once_per_session(self, caplog:pytest.LogCaptureFixture) -> None:
+        """Repeated page loads must not repeat the warning, nor re-probe the width."""
+        scraper = self._scraper()
+        with (
+            caplog.at_level(logging.WARNING),
+            patch.object(scraper, "web_execute", new_callable = AsyncMock, return_value = 390) as execute,
+        ):
+            await scraper._warn_if_viewport_too_narrow()
+            caplog.clear()
+            await scraper._warn_if_viewport_too_narrow()
+
+        assert execute.await_count == 1  # second call short-circuits before probing
+        assert not caplog.text
+
+    @pytest.mark.asyncio
+    async def test_ignores_non_kleinanzeigen_pages(self, caplog:pytest.LogCaptureFixture) -> None:
+        """The breakpoint is a property of kleinanzeigen.de; other hosts must not be probed at all."""
+        scraper = self._scraper("https://login.example.com/")
+        with (
+            caplog.at_level(logging.WARNING),
+            patch.object(scraper, "web_execute", new_callable = AsyncMock, return_value = 390) as execute,
+        ):
+            await scraper._warn_if_viewport_too_narrow()
+
+        execute.assert_not_awaited()
+        assert not caplog.text
+
+    @pytest.mark.asyncio
+    async def test_no_warning_without_page(self, caplog:pytest.LogCaptureFixture) -> None:
+        """Without an open page there is nothing to measure."""
+        scraper = WebScrapingMixin()
+        with caplog.at_level(logging.WARNING):
+            await scraper._warn_if_viewport_too_narrow()
+        assert not caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", [None, 0, -1, "768", True, float("nan"), {"width": 390}])
+    async def test_stays_silent_for_unusable_width(self, value:object, caplog:pytest.LogCaptureFixture) -> None:
+        """An undeterminable width must never produce a false alarm."""
+        scraper = self._scraper()
+        with (
+            caplog.at_level(logging.WARNING),
+            patch.object(scraper, "web_execute", new_callable = AsyncMock, return_value = value),
+        ):
+            await scraper._warn_if_viewport_too_narrow()
+
+        assert not caplog.text
+        assert scraper._viewport_width_warning_emitted is False
+
+    @pytest.mark.asyncio
+    async def test_probe_failure_is_not_fatal(self, caplog:pytest.LogCaptureFixture) -> None:
+        """A failing width probe must stay silent instead of surfacing as a warning."""
+        scraper = self._scraper()
+        with (
+            caplog.at_level(logging.WARNING),
+            patch.object(scraper, "web_execute", new_callable = AsyncMock, side_effect = ProtocolException("boom")),
+        ):
+            await scraper._warn_if_viewport_too_narrow()
+
+        assert not caplog.text
+
+    @pytest.mark.asyncio
+    async def test_effective_viewport_width_uses_inner_width(self) -> None:
+        """`window.innerWidth` is what CSS media queries evaluate against; clientWidth excludes the scrollbar."""
+        scraper = self._scraper()
+        with patch.object(scraper, "web_execute", new_callable = AsyncMock, return_value = 1280) as execute:
+            assert await scraper._effective_viewport_width() == 1280
+        execute.assert_awaited_once_with("window.innerWidth")
+
+    def test_new_session_starts_without_warning_flag(self) -> None:
+        """Each session re-evaluates the viewport, so the once-per-session flag starts cleared."""
+        assert WebScrapingMixin()._viewport_width_warning_emitted is False

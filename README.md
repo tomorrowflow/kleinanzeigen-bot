@@ -28,9 +28,12 @@
 ### Key Features
 
 - **Automated Publishing**: Publish new listings from YAML/JSON configuration files
+- **Vehicle Package Selection**: Configure `publishing.package_selection: BASIS` to automatically select the verified free Basis package and submit the listing. Without this explicit setting, the default `MANUAL` leaves package selection and publication to you in the browser.
 - **Smart Republishing**: Automatically republish listings at configurable intervals to keep them at the top of search results
 - **Bulk Management**: Update or delete multiple listings at once
 - **Download Listings**: Download existing listings from your profile to local configuration files
+- **List Online Listings**: View current account listings with IDs, status, and expiry dates
+- **Sync Listing Status**: Write the current online status and expiry date of your listings to the local ad files
 - **Extend Listings**: Extend ads close to expiry to keep watchers/savers and preserve the monthly ad quota
 - **Browser Automation**: Uses Chromium-based browsers (Chrome, Edge, Chromium) for reliable automation
 - **Flexible Configuration**: Configure defaults once, override per listing as needed
@@ -82,32 +85,63 @@ Die Nutzung erfolgt auf eigenes Risiko. Jede rechtswidrige Verwendung ist unters
 
 ### Installation using Docker
 
-1. The following components need to be installed:
-   1. [Docker](https://www.docker.com/)
-   1. [Bash](https://www.gnu.org/software/bash/) (on Windows e.g. via [Cygwin](https://www.cygwin.com/), [MSys2](https://www.msys2.org/) or git)
-   1. [X11 - X Window System](https://en.wikipedia.org/wiki/X_Window_System) display server (on Windows e.g. [Portable-X-Server](https://github.com/P-St/Portable-X-Server/releases/latest))
+1. [Docker](https://www.docker.com/) needs to be installed.
+
+The image contains Chromium with a full font set and the locales `de_DE`, `en_US` and `en_GB` (default `de_DE`, time zone `Europe/Berlin`), plus a browser desktop ([KasmVNC](https://github.com/kasmtech/KasmVNC)) you open in your own web browser.
 
 **Running the docker image:**
-
-1. Ensure the X11 Server is running
 
 1. Run the docker image:
 
    ```bash
-   X11_DISPLAY=192.168.50.34:0.0 # replace with IP address of workstation where X11 server is running
-
    DATA_DIR=/var/opt/data/kleinanzeigen-bot # path to config
 
    # /mnt/data is the container's default working directory
-   docker run --rm --interactive --tty \
-     --shm-size=256m \
-     -e DISPLAY=$X11_DISPLAY \
+   docker run --rm --interactive --tty --init \
+     --shm-size=1g \
+     -p 127.0.0.1:6080:6080 \
      -v $DATA_DIR:/mnt/data \
      ghcr.io/second-hand-friends/kleinanzeigen-bot:latest \
-     --help
+     publish
    ```
 
    Use `ghcr.io/second-hand-friends/kleinanzeigen-bot:preview` for the preview channel.
+
+   The browser desktop exists while the command runs; the container (and the desktop) ends together with it.
+   Commands that only print something, like `--help`, finish immediately:
+   `docker run --rm ghcr.io/second-hand-friends/kleinanzeigen-bot:latest --help`.
+
+   The bot runs as the unprivileged user `user` (UID 1000), or as the owner of the mounted data directory if that is not root. A new, empty data directory is handed over to `user` automatically.
+   Data directories that contain root-owned files (existing installations) keep working: the bot then still runs as root and logs a hint. Run `chown -R 1000:1000 $DATA_DIR` to switch to the unprivileged user.
+   `docker run --user <uid>:<gid>` selects the account explicitly and `-e RUN_AS_ROOT=1` forces root.
+
+1. Open the browser desktop at <http://localhost:6080>. The login is `user`. The password is generated on the first start, printed in the container log
+   and saved to `$DATA_DIR/.vnc-password`, so it is still available after the container has ended: `cat $DATA_DIR/.vnc-password`.
+   The desktop adapts to the size of your browser window. The bot's own browser appears there while a command runs;
+   right-click the desktop background and choose *Chromium* to open an additional browser (with a separate profile) for manual use.
+
+> [!WARNING]
+> The desktop gives full control over the bot's browser, including your logged-in Kleinanzeigen session, and the connection is plain HTTP (the password is sent unencrypted).
+> Publish the port on `127.0.0.1` only (`-p 127.0.0.1:6080:6080`) and use an SSH tunnel or an HTTPS reverse proxy for remote access.
+> Do not use `-p 6080:6080` or `--network host` on a machine reachable from untrusted networks, and choose a strong `VNC_PASSWORD`.
+
+**Settings** (all optional, pass with `-e NAME=value`):
+
+| Variable            | Meaning                                                                                                                                  |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `VNC_PASSWORD`      | Your own desktop password (at least 6 characters). If unset, a password is generated.                                                                                               |
+| `VNC_DISABLE`       | `1` starts no desktop (use together with your own `DISPLAY`).                                                                            |
+| `DISPLAY`           | If set, the bot uses that X11 server (e.g. `192.168.50.34:0.0` on your workstation) and no desktop is started.                           |
+| `VNC_GEOMETRY`      | Desktop size, default `1440x900`.                                                                                                        |
+| `LANG`, `TZ`        | Locale and time zone of the browser, e.g. `en_US.UTF-8` and `America/New_York`. Only the locales listed above are installed.               |
+| `GPU_ACCELERATION`  | `auto` (default) uses the GPU if a render node is usable, `on` aborts if it is not, `off` forces software rendering.                    |
+| `GPU_RENDER_NODE`   | Render node to use, default is the first `/dev/dri/renderD*`.                                                                            |
+
+**3D acceleration** depends on your host. Pass the GPU into the container with `--device /dev/dri --group-add $(getent group render | cut -d: -f3)` on Linux hosts with an Intel or AMD GPU.
+Without a GPU (VPS, Docker Desktop on Windows/macOS, NVIDIA's proprietary driver) the desktop is rendered in software and Chromium renders WebGL with SwiftShader, so WebGL stays available (slower, and the renderer name reveals SwiftShader).
+The startup log states which mode is used.
+
+To sign in manually (CAPTCHA, SMS verification), run the container with the `login` command and `-it`; see [Manual login](docs/BROWSER_TROUBLESHOOTING.md#manual-login-and-sms-device-verification).
 
 ### Installation from source
 
@@ -157,7 +191,6 @@ Die Nutzung erfolgt auf eigenes Risiko. Jede rechtswidrige Verwendung ist unters
    1. [Docker](https://www.docker.com/)
    1. [git client](https://git-scm.com/downloads)
    1. [Bash](https://www.gnu.org/software/bash/) (on Windows e.g. via [Cygwin](https://www.cygwin.com/), [MSys2](https://www.msys2.org/) or git)
-   1. [X11 - X Window System](https://en.wikipedia.org/wiki/X_Window_System) display server (on Windows e.g. [Portable-X-Server](https://github.com/P-St/Portable-X-Server/releases/latest))
 
 1. Clone the repo using
 
@@ -168,6 +201,12 @@ Die Nutzung erfolgt auf eigenes Risiko. Jede rechtswidrige Verwendung ist unters
 1. Open the cloned directory in a Bash terminal window and navigate to the [docker](docker) subdirectory
 
 1. Execute `bash build-image.sh`
+
+   Additional arguments are passed to `docker build`. To choose the locales installed in the image, the default locale or the container user's UID, use e.g.:
+
+   ```bash
+   bash build-image.sh --build-arg LOCALES="fr_FR.UTF-8 en_US.UTF-8" --build-arg DEFAULT_LANG=fr_FR.UTF-8 --build-arg USER_UID=1001
+   ```
 
 1. Ensure the image is built:
 
@@ -180,23 +219,19 @@ Die Nutzung erfolgt auf eigenes Risiko. Jede rechtswidrige Verwendung ist unters
 
 **Running the docker image:**
 
-1. Ensure the X11 Server is running
+Run it as described in [Installation using Docker](#installation-using-docker), using the image name `second-hand-friends/kleinanzeigen-bot`:
 
-1. Run the docker image:
+```bash
+DATA_DIR=/var/opt/data/kleinanzeigen-bot # path to config
 
-   ```bash
-   X11_DISPLAY=192.168.50.34:0.0 # replace with IP address of workstation where X11 server is running
-
-   DATA_DIR=/var/opt/data/kleinanzeigen-bot # path to config
-
-   # /mnt/data is the container's default working directory
-   docker run --rm --interactive --tty \
-     --shm-size=256m \
-     -e DISPLAY=$X11_DISPLAY \
-     -v $DATA_DIR:/mnt/data \
-     second-hand-friends/kleinanzeigen-bot \
-     --help
-   ```
+# /mnt/data is the container's default working directory
+docker run --rm --interactive --tty --init \
+  --shm-size=1g \
+  -p 127.0.0.1:6080:6080 \
+  -v $DATA_DIR:/mnt/data \
+  second-hand-friends/kleinanzeigen-bot \
+  publish
+```
 
 ## <a name="usage"></a>Usage
 
@@ -206,12 +241,14 @@ Usage: kleinanzeigen-bot COMMAND [OPTIONS]
 
 Commands:
   publish  - (re-)publishes ads
+  draft    - saves new ads as drafts without publishing them
   verify   - verifies the configuration files and ad integrity
   delete   - deletes ads
   update   - updates published ads
   extend   - extends ads within the 8-day window before expiry (keeps watchers/savers and does not count towards the monthly ad quota)
   reserve  - reserves ads: removes them from search results while keeping the ad ID, age, view count and watchers/savers
   activate - re-activates reserved ads
+  login    - opens a visible browser for manual login and device verification
   download - downloads one or multiple ads
   update-check - checks for available updates
   update-content-hash – recalculates each ad's content_hash based on the current ad_defaults;
@@ -225,6 +262,10 @@ Commands:
   stats    - records views, watchers and price of all published ads to a history file (changes nothing)
   ads-probe - records the network calls made by the ad overview, e.g. views/watchers (diagnostic, changes nothing)
   status   - shows ad status and APR preview details
+  list     - lists current online ads with ID, title, state, and expiry date
+  fields   - prints the fields of a category (key, required flag, options) as JSON without publishing anything
+  sync-status - writes the online state and expiry date of your ads to the local ad files
+                (changes nothing online and keeps all other local settings)
   --
   help     - displays this help (default command)
   version  - displays the application version
@@ -238,10 +279,13 @@ Options:
         * changed: only publish ads that have been modified since last publication
         * <id(s)>: provide one or several ads by ID to (re-)publish, like e.g. "--ads=1,2,3" ignoring republication_interval
         * Combinations: You can combine multiple selectors with commas, e.g. "--ads=changed,due" to publish both changed and due ads
-  --ads=all|new|<id(s)> (download) - specifies which ads to download (DEFAULT: new)
+  --ads=new (draft) - saves new ads (without id) as drafts (DEFAULT: new). The ad YAML is not modified,
+        so every run creates a new draft: running draft twice for the same ad creates a duplicate draft.
+  --ads=all|new|drafts|<id(s)> (download) - specifies which ads to download (DEFAULT: new)
         Possible values:
         * all: downloads all ads from your profile
         * new: downloads ads from your profile that are not locally saved yet
+        * drafts: saves online drafts (e.g. from the mobile app) as *.yaml.draft files below "drafts/" in the download directory
         * <id(s)>: provide one or several ads by ID to download, like e.g. "--ads=1,2,3"
   --ads=all|changed|<id(s)> (update) - specifies which ads to update (DEFAULT: changed)
         Possible values:
@@ -258,6 +302,17 @@ Options:
         * all: switch all eligible ads
         * <id(s)>: specify ad IDs, e.g. "--ads=1,2,3"
         * Note: ads already in the target state are skipped.
+  --ads=all|<id(s)> (sync-status) - specifies which local ads to synchronize (DEFAULT: all)
+        Possible values:
+        * all: synchronize all local ads that have an ID and report online ads without a local file
+        * <id(s)>: specify ad IDs, e.g. "--ads=1,2,3"
+  --ads=all|due|online-all|<id(s)> (delete) - specifies which ads to delete (REQUIRED)
+        Possible values:
+        * all: delete all ads from your local ad files
+        * due: delete all ads whose republication_interval has elapsed
+        * online-all: delete all ads your account lists online, regardless of local files
+        * <id(s)>: specify ad IDs to delete, e.g. "--ads=1,2,3"
+  --category=<name or path> (fields) - category whose fields are printed, e.g. "210/217/zubehoer" or a name from categories.yaml (REQUIRED)
   --unread (messages) - only fetch the history of conversations with unread messages
   --conversation=<ID> (reply, mark-read) - id of the conversation; always required explicitly
   --text=<TEXT> (reply) - the reply text. Refused if it looks like it contains a phone number
@@ -280,6 +335,39 @@ Options:
   -v, --verbose     - enables verbose output - only useful when troubleshooting issues
 ```
 <!-- readme-usage:generated:end -->
+
+`kleinanzeigen-bot list` logs in and reads your current online listings, showing
+each listing's ID, title, status, and expiry date when available. It does not
+download listings or change them. In a source checkout, use `pdm run app list`.
+This differs from `status`, which describes only local ad files. If the online
+list cannot be fetched completely, `list` fails instead of showing a partial list.
+
+`kleinanzeigen-bot sync-status` reads the same online list and writes each listing's
+status and expiry date to the matching local ad file (matched by `id`) as
+[`online_state` and `expires_on`](docs/AD_CONFIGURATION.md#auto-managed-fields), e.g. after
+you extended a listing on the website. All other local settings stay unchanged, the ads do not
+count as changed for `publish`/`update`, and nothing is changed online. Local ads that are not
+listed online and online listings without a local file are reported, not deleted or downloaded.
+Use `--ads=<id(s)>` to sync only specific ads.
+
+`publish` and `update` process the remaining ads when an individual ad fails, then
+exit with status `1` if any ads failed. Visible form-validation errors include the
+field labels and messages; correct the affected ad configuration before retrying.
+An uncertain submission is never automatically retried because it may already be
+online. Successful batches and batches containing only skipped ads exit with status `0`.
+
+`delete` acts on the ads in your local ad files. Before deleting by ID, it checks the IDs against
+your account's current online ad list; IDs that are not listed there (for example after moving ads
+to another account) are skipped with a warning, their files are left unchanged, and the remaining
+ads are still deleted. If the online list cannot be fetched completely, ads are deleted by ID
+without this check, as before.
+
+`delete --ads=online-all` instead deletes every ad your account currently lists online, regardless of your
+local ad files. It uses the same complete, paginated list as `list`, prints how many ads it found before the
+first deletion, and deletes nothing if that list cannot be fetched completely. Local ad files are not changed.
+
+If a delete request for a single ad is rejected by the server (for example with HTTP 500), the error is logged
+and the remaining ads are still processed; the command then exits with status `1` so the partial failure is visible.
 
 > **Note:** The output of `kleinanzeigen-bot help` is always the most up-to-date reference for available commands and options.
 
@@ -437,6 +525,7 @@ This command will check your browser setup and provide troubleshooting informati
 - [tillvogt/KleinanzeigenScraper](https://github.com/tillvogt/KleinanzeigenScraper) (Python) Webscraper which stores scraped info from kleinanzeigen.de in an SQL database
 - [TLINDEN/Kleingebäck](https://github.com/TLINDEN/kleingebaeck) (Go) kleinanzeigen.de Backup
 - [bkd3sign/kleinanzeigen-bot-ui](https://github.com/bkd3sign/kleinanzeigen-bot-ui) (TypeScript) A self-hosted web interface for kleinanzeigen-bot
+- [Ollornog/kleinanzeigen-assistant](https://github.com/Ollornog/kleinanzeigen-assistant) (Python) Desktop app built on kleinanzeigen-bot: ads from folders, scheduled price reductions, inbox with AI reply drafts
 
 ## <a name="license"></a>License
 

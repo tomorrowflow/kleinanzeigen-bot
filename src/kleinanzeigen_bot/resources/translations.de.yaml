@@ -151,7 +151,6 @@ kleinanzeigen_bot/runtime_config.py:
   load_config:
     "config": "Konfiguration"
     "Loaded %s categories from categories.yaml": "%s Kategorien aus categories.yaml geladen"
-    "Loaded %s categories from categories_old.yaml": "%s Kategorien aus categories_old.yaml geladen"
     "Loaded %s categories from config.yaml (custom)": "%s Kategorien aus config.yaml geladen (benutzerdefiniert)"
     "Loaded %s categories in total": "%s Kategorien insgesamt geladen"
     "No categories loaded - category files may be missing or empty": "Keine Kategorien geladen - Kategorie-Dateien fehlen oder sind leer"
@@ -191,6 +190,16 @@ kleinanzeigen_bot/app.py:
     "Unknown command: %s": "Unbekannter Befehl: %s"
     "Timing collector flush failed: %s": "Zeitmessdaten konnten nicht gespeichert werden: %s"
 
+  _handle_login:
+    ? "Manual login needs a persistent, visible browser session. Set browser.use_private_window to false and remove --headless, --incognito, --guest and --inprivate from browser.arguments."
+    : "Die manuelle Anmeldung benötigt eine persistente, sichtbare Browser-Sitzung. browser.use_private_window auf false setzen und --headless, --incognito, --guest und --inprivate aus browser.arguments entfernen."
+    "Manual login requires an interactive terminal.": "Die manuelle Anmeldung benötigt ein interaktives Terminal."
+    "Complete login and any device verification in the browser, then return to this terminal.": "Anmeldung und gegebenenfalls Geräteverifizierung im Browser abschließen, dann zu diesem Terminal zurückkehren."
+    "Reloading the start page timed out. Checking the login state on the current page.": "Das Neuladen der Startseite hat zu lange gedauert. Der Anmeldestatus wird auf der aktuellen Seite geprüft."
+    "Press ENTER when done...": "EINGABETASTE drücken, wenn erledigt..."
+    "Manual login could not be confirmed. Check the account and try again.": "Die manuelle Anmeldung konnte nicht bestätigt werden. Konto prüfen und erneut versuchen."
+    "Manual login confirmed. The browser session is saved in the configured profile.": "Manuelle Anmeldung bestätigt. Die Browsersitzung wird im konfigurierten Profil gespeichert."
+
   _handle_verify:
     "############################################": "############################################"
     "DONE: No configuration errors found.": "FERTIG: Keine Konfigurationsfehler gefunden."
@@ -199,10 +208,18 @@ kleinanzeigen_bot/app.py:
     "############################################": "############################################"
     "DONE: No active ads found.": "FERTIG: Keine aktiven Anzeigen gefunden."
 
+  _handle_fields:
+    "Missing --category=<name or path> for the fields command.": "Für den Befehl fields fehlt --category=<Name oder Pfad>."
+
   _handle_publish:
     "############################################": "############################################"
     "DONE: No new/outdated ads found.": "FERTIG: Keine neuen/veralteten Anzeigen gefunden."
     "Invalid --ads selector: \"%s\". Valid values: comma-separated keywords (all, new, due, changed) or numeric IDs.": "Ungültiger --ads-Selektor: \"%s\". Gültige Werte: kommagetrennte Schlüsselwörter (all, new, due, changed) oder numerische IDs."
+
+  _handle_draft:
+    "############################################": "############################################"
+    "DONE: No new ads found.": "FERTIG: Keine neuen Anzeigen gefunden."
+    "Invalid --ads selector for draft: \"%s\". Valid values: new.": "Ungültiger --ads-Selektor für draft: \"%s\". Gültiger Wert: new."
 
   _handle_update:
     "############################################": "############################################"
@@ -212,6 +229,7 @@ kleinanzeigen_bot/app.py:
   _handle_delete:
     "############################################": "############################################"
     "DONE: No ads to delete found.": "FERTIG: Keine zu löschenden Anzeigen gefunden."
+    "Missing or invalid --ads selector: \"%s\". Valid values: all, due, online-all or comma-separated numeric IDs.": "Fehlender oder ungültiger --ads-Selektor: \"%s\". Gültige Werte: all, due, online-all oder kommagetrennte numerische IDs."
 
   _handle_extend:
     "############################################": "############################################"
@@ -226,10 +244,15 @@ kleinanzeigen_bot/app.py:
     "Invalid --ads selector: \"%s\". Valid values: all or comma-separated numeric IDs.": "Ungültiger --ads-Selektor: \"%s\". Gültige Werte: all oder kommagetrennte numerische IDs."
 
   _handle_download:
-    "Invalid --ads selector: \"%s\". Valid values: comma-separated keywords (all, new) or numeric IDs.": "Ungültiger --ads-Selektor: \"%s\". Gültige Werte: kommagetrennte Schlüsselwörter (all, new) oder numerische IDs."
+    "Invalid --ads selector: \"%s\". Valid values: comma-separated keywords (all, new, drafts) or numeric IDs.": "Ungültiger --ads-Selektor: \"%s\". Gültige Werte: kommagetrennte Schlüsselwörter (all, new, drafts) oder numerische IDs."
 
   _handle_status:
     "No ad files found.": "Keine Anzeigendateien gefunden."
+
+  _handle_sync_status:
+    "############################################": "############################################"
+    "DONE: No local ads with the given IDs found.": "FERTIG: Keine lokalen Anzeigen mit den angegebenen IDs gefunden."
+    "Invalid --ads selector: \"%s\". Valid values: all or comma-separated numeric IDs.": "Ungültiger --ads-Selektor: \"%s\". Gültige Werte: all oder kommagetrennte numerische IDs."
 
 #################################################
 kleinanzeigen_bot/login_flow.py:
@@ -294,8 +317,25 @@ kleinanzeigen_bot/login_flow.py:
 kleinanzeigen_bot/publishing_workflow.py:
   open_ad_for_edit:
     "Could not reach edit form for ad %s through the ad overview": "Das Bearbeitungsformular für Anzeige %s konnte über die Anzeigenübersicht nicht erreicht werden"
+    "Opened edit form for ad %s directly": "Bearbeitungsformular für Anzeige %s direkt geöffnet"
+    "Edit form for ad %s not shown on its direct link; using the ad overview": "Bearbeitungsformular für Anzeige %s über den direkten Link nicht angezeigt; nutze die Anzeigenübersicht"
 
 #################################################
+
+  save_ad_draft:
+    "Saving draft for ad '%s'...": "Speichere Entwurf für Anzeige '%s'..."
+
+  save_ad_drafts:
+    "Processing %s/%s: '%s' from [%s]...": "Verarbeite %s/%s: '%s' aus [%s]..."
+    " -> SKIPPED: drafts are only created for new ads, '%s' already has an id": " -> ÜBERSPRUNGEN: Entwürfe werden nur für neue Anzeigen erstellt, '%s' hat bereits eine ID"
+    "Draft for '%s' may have been saved (%s). Check your drafts before retrying.": "Der Entwurf für '%s' wurde möglicherweise gespeichert (%s). Prüfe deine Entwürfe, bevor du es erneut versuchst."
+    "Could not save draft for '%s': %s": "Entwurf für '%s' konnte nicht gespeichert werden: %s"
+    " -> SUCCESS: draft saved for '%s'": " -> ERFOLG: Entwurf für '%s' gespeichert"
+    "############################################": "############################################"
+    "DONE: saved %s (%s failed)": "FERTIG: %s gespeichert (%s fehlgeschlagen)"
+    "DONE: saved %s": "FERTIG: %s gespeichert"
+    "Failed to save %s": "Speichern von %s fehlgeschlagen"
+    "draft": "Entwurf"
 
   publish_ad:
     "Publishing ad '%s'...": "Veröffentliche Anzeige '%s'..."
@@ -309,15 +349,27 @@ kleinanzeigen_bot/publishing_workflow.py:
   _pause_between_ads:
     "Waiting %s-%s seconds before the next ad...": "Warte %s-%s Sekunden vor der nächsten Anzeige..."
 
+  delete_old_ad_if_needed:
+    "Skipping deletion of old ad %s for '%s': it is not listed in this account's ads.": "Löschen der alten Anzeige %s für '%s' übersprungen: Sie ist in den Anzeigen dieses Kontos nicht aufgeführt."
+    "Keeping old ad %s for '%s': replacement ad %s is not confirmed active.": "Alte Anzeige %s für '%s' bleibt erhalten: Ersatzanzeige %s ist nicht als aktiv bestätigt."
+
   _fetch_published_ads_for_publish:
     "Skipping title-based publishes because full published-ad list could not be fetched before publish: %s": "Titelbasierte Veröffentlichungen werden übersprungen, weil die vollständige Liste veröffentlichter Anzeigen vor der Veröffentlichung nicht abgerufen werden konnte: %s"
     "Complete published-ad snapshot unavailable; no-ID publish recovery is disabled: %s": "Vollständiger Stand der veröffentlichten Anzeigen nicht verfügbar; die Wiederherstellung nach Veröffentlichung ohne Anzeigen-ID ist deaktiviert: %s"
 
-  _log_configuration_error:
-    "Category resolution failed for '%s': %s. Skipping ad (configuration error, no retry).": "Kategorieauflösung fehlgeschlagen für '%s': %s. Anzeige wird übersprungen (Konfigurationsfehler, kein erneuter Versuch)."
-    ? "Form rejected '%s' with %s field error(s); nothing was submitted. Fix the ad file and run again. Skipping ad (configuration error, no retry)."
-    : "Formular hat '%s' mit %s Feldfehler(n) abgelehnt; es wurde nichts abgesendet. Anzeigendatei korrigieren und erneut ausführen. Anzeige wird übersprungen (Konfigurationsfehler, kein erneuter Versuch)."
-    " -> form field error %s": " -> Formularfeldfehler %s"
+  _report_batch_result:
+    "Failed to publish %s": "Veröffentlichen von %s fehlgeschlagen"
+    "DONE: (Re-)published %s (%s failed)": "FERTIG: %s (erneut) veröffentlicht (%s fehlgeschlagen)"
+    "DONE: (Re-)published %s": "FERTIG: %s (erneut) veröffentlicht"
+    "ad": "Anzeige"
+    "Failed to update %s": "Aktualisieren von %s fehlgeschlagen"
+    "DONE: updated %s (%s failed)": "FERTIG: %s aktualisiert (%s fehlgeschlagen)"
+    "DONE: updated %s": "FERTIG: %s aktualisiert"
+
+  _report_required_action:
+    ? "Manual package selection required for '%s': %s. Run in an interactive terminal or explicitly configure publishing.package_selection: BASIS."
+    : "Manuelle Paketauswahl für '%s' erforderlich: %s. In einem interaktiven Terminal ausführen oder publishing.package_selection: BASIS ausdrücklich konfigurieren."
+    "Form rejected for '%s': %s. Correct the ad configuration before retrying.": "Formular für '%s' abgelehnt: %s. Vor einem erneuten Versuch die Anzeigenkonfiguration korrigieren."
 
   publish_ads:
     "Processing %s/%s: '%s' from [%s]...": "Verarbeite %s/%s: '%s' von [%s]..."
@@ -325,35 +377,44 @@ kleinanzeigen_bot/publishing_workflow.py:
     ? "Skipping '%s' because strict published-ad fetch failed before publish. Retry by re-running the publish after transient API issues have resolved."
     : "'%s' wird übersprungen, weil der strikte Abruf veröffentlichter Anzeigen vor der Veröffentlichung fehlgeschlagen ist. Wiederholen Sie die Veröffentlichung, nachdem vorübergehende API-Probleme behoben sind."
     "Attempt %s/%s failed for '%s': %s. Retrying...": "Versuch %s/%s fehlgeschlagen für '%s': %s. Erneuter Versuch..."
-    "Attempt %s/%s for '%s' reached submit boundary but failed: %s. Not retrying to prevent duplicate listings.": "Versuch %s/%s für '%s' hat die Submit-Grenze erreicht, ist aber fehlgeschlagen: %s. Kein erneuter Versuch, um doppelte Anzeigen zu vermeiden."
+    ? "Attempt %s/%s for '%s' reached submit boundary but failed: %s. Not retrying to prevent duplicate listings. Inventory-based ID recovery is disabled for the remaining batch."
+    : "Versuch %s/%s für '%s' hat die Submit-Grenze erreicht, ist aber fehlgeschlagen: %s. Kein erneuter Versuch, um doppelte Anzeigen zu vermeiden. Die ID-Wiederherstellung aus dem Anzeigenbestand ist für den restlichen Stapel deaktiviert."
     "Manual recovery required for '%s'. Check 'Meine Anzeigen' to confirm whether the ad was posted.": "Manuelle Wiederherstellung für '%s' erforderlich. Prüfen Sie in 'Meine Anzeigen', ob die Anzeige veröffentlicht wurde."
     ? "If posted, sync local state with 'kleinanzeigen-bot download --ads=new' or 'kleinanzeigen-bot download --ads=<id>'; otherwise rerun publish for this ad."
     : "Falls veröffentlicht, lokalen Stand mit 'kleinanzeigen-bot download --ads=new' oder 'kleinanzeigen-bot download --ads=<id>' synchronisieren; andernfalls Veröffentlichung für diese Anzeige erneut starten."
     ? "Persistence failed for '%s' after ad submission. Ad ID: %s. No retry performed. If the ad is online, sync local state manually."
     : "Persistenz für '%s' nach dem Absenden der Anzeige fehlgeschlagen. Anzeigen-ID: %s. Kein erneuter Versuch ausgeführt. Falls die Anzeige online ist, lokalen Stand manuell synchronisieren."
     "All %s attempts failed for '%s': %s. Skipping ad.": "Alle %s Versuche fehlgeschlagen für '%s': %s. Überspringe Anzeige."
-    "DONE: (Re-)published %s (%s failed after retries)": "FERTIG: %s (erneut) veröffentlicht (%s fehlgeschlagen nach Wiederholungen)"
-    "DONE: (Re-)published %s": "FERTIG: %s (erneut) veröffentlicht"
-    "ad": "Anzeige"
+    "Category resolution failed for '%s': %s. Skipping ad (configuration error, no retry).": "Kategorieauflösung fehlgeschlagen für '%s': %s. Anzeige wird übersprungen (Konfigurationsfehler, kein erneuter Versuch)."
 
   update_ads:
     "Processing %s/%s: '%s' from [%s]...": "Verarbeite %s/%s: '%s' von [%s]..."
     "Skipping because ad is reserved": "Überspringen, da Anzeige reserviert ist"
     " -> SKIPPED: ad '%s' (ID: %s) not found in published ads": " -> ÜBERSPRUNGEN: Anzeige '%s' (ID: %s) nicht in veröffentlichten Anzeigen gefunden"
     "Attempt %s/%s for '%s' reached submit boundary but failed: %s. Not retrying to prevent duplicate modifications.": "Versuch %s/%s für '%s' hat die Sendegrenze erreicht, ist aber fehlgeschlagen: %s. Kein weiterer Versuch, um doppelte Änderungen zu vermeiden."
+    "Category resolution failed for '%s': %s. Skipping ad (configuration error, no retry).": "Kategorieauflösung fehlgeschlagen für '%s': %s. Anzeige wird übersprungen (Konfigurationsfehler, kein erneuter Versuch)."
     "Manual recovery required for '%s'. Check 'Meine Anzeigen' to confirm whether the update was applied.": "Manuelle Nachbearbeitung für '%s' erforderlich. Bitte unter 'Meine Anzeigen' prüfen, ob die Aktualisierung übernommen wurde."
     ? "Persistence failed for '%s' after ad update submission. Ad ID: %s. No retry performed. If the ad is online, sync local state manually."
     : "Persistenz für '%s' nach dem Absenden der Anzeigenaktualisierung fehlgeschlagen. Anzeigen-ID: %s. Kein erneuter Versuch ausgeführt. Falls die Anzeige online ist, lokalen Stand manuell synchronisieren."
     "All %s attempts failed for '%s': %s. Skipping ad.": "Alle %s Versuche für '%s' sind fehlgeschlagen: %s. Anzeige wird übersprungen."
     "Attempt %s/%s failed for '%s': %s. Retrying...": "Versuch %s/%s für '%s' ist fehlgeschlagen: %s. Erneuter Versuch..."
     " -> Could not confirm update for '%s', but changes may be online": " -> Aktualisierung für '%s' konnte nicht bestätigt werden, aber Änderungen könnten online sein"
-    "DONE: updated %s (%s failed after retries)": "FERTIG: %s aktualisiert (%s nach Wiederholungen fehlgeschlagen)"
-    "DONE: updated %s": "FERTIG: %s aktualisiert"
-    "ad": "Anzeige"
 
 #################################################
 kleinanzeigen_bot/published_ads.py:
 #################################################
+  _published_ad_state_label:
+    "active": "aktiv"
+    "reserved": "reserviert"
+    "inactive": "inaktiv"
+
+  render_published_ads:
+    "No online ads found.": "Keine Online-Anzeigen gefunden."
+    "ID": "ID"
+    "title": "Titel"
+    "status": "Status"
+    "expires": "Ablaufdatum"
+
   fetch_published_ads:
     "Stopping pagination after %s pages to avoid infinite loop": "Stoppe die Seitenaufschaltung nach %s Seiten, um eine Endlosschleife zu vermeiden"
     "Pagination request failed on page %s: %s": "Seitenabfrage auf Seite %s fehlgeschlagen: %s"
@@ -377,6 +438,26 @@ kleinanzeigen_bot/published_ads.py:
 #################################################
 kleinanzeigen_bot/publishing_form.py:
 #################################################
+  _resolve_category_text:
+    "Category [%s] resolved to ID [%s]. Use the ID in the ad file to skip this lookup.": "Kategorie [%s] wurde zur ID [%s] aufgelöst. Verwende die ID in der Anzeigendatei, um diese Abfrage zu sparen."
+    "Category [%s] could not be resolved from the site: %s": "Kategorie [%s] konnte nicht über die Seite aufgelöst werden: %s"
+    "Category [%s] unknown. Using category [%s] with ID [%s] instead.": "Kategorie [%s] unbekannt. Verwende stattdessen Kategorie [%s] mit ID [%s]."
+
+  set_category:
+    "Unknown category alias '%s'. Use a category name from categories.yaml or a numeric category path.": "Unbekannter Kategorie-Alias '%s'. Verwenden Sie einen Kategorienamen aus categories.yaml oder einen numerischen Kategoriepfad."
+    "Category element 'cat_%s' not found. Page layout: %s": "Kategorie-Element 'cat_%s' nicht gefunden. Seitenlayout: %s"
+
+  _click_category_dialog_level:
+    "Category dialog has no unique match for '%(category)s' at path segment '%(segment)s'. Offered choices: %(offered)s": "Im Kategorie-Dialog gibt es für '%(category)s' auf Pfadstufe '%(segment)s' keine eindeutige Auswahl. Angezeigte Optionen: %(offered)s"
+
+  _set_category_in_dialog:
+    "Category dialog cannot resolve the configured category path '%s' to visible labels.": "Der Kategorie-Dialog kann den konfigurierten Kategorienpfad '%s' nicht in sichtbare Bezeichnungen auflösen."
+    ? "Kleinanzeigen asks for one more selection under '%(category)s'. Append one of these values to the category path: %(offered)s"
+    : "Kleinanzeigen verlangt unter '%(category)s' eine weitere Auswahl. Hänge einen dieser Werte an den Kategoriepfad an: %(offered)s"
+    "Category dialog did not select the requested leaf '%s'.": "Der Kategorie-Dialog hat die gewünschte Unterkategorie '%s' nicht ausgewählt."
+    "Category dialog does not have one unique apply button for '%s'.": "Der Kategorie-Dialog hat für '%s' keine eindeutige Schaltfläche zum Übernehmen."
+    "Category dialog remained open after applying '%s'.": "Der Kategorie-Dialog blieb nach dem Übernehmen von '%s' geöffnet."
+
   _open_shipping_size_selection:
     "Failed to configure shipping options in dialog!": "Versandoptionen konnten im Dialog nicht konfiguriert werden!"
 
@@ -397,19 +478,8 @@ kleinanzeigen_bot/publishing_form.py:
 
   set_contact_location:
     "Unsupported city element type while setting contact location: <%s>": "Nicht unterstützter Stadt-Elementtyp beim Setzen des Kontaktorts: <%s>"
-    "ad-city is a <input readonly> with value '%s' (zip-derived) - accepting instead of combobox selection.": "ad-city ist ein <input readonly> mit Wert '%s' (aus PLZ abgeleitet) - übernehme statt Combobox-Auswahl."
-
-  set_category:
-    "Unknown category alias '%s'. Use a category name from categories.yaml or a numeric category path.": "Unbekannter Kategorie-Alias '%s'. Verwenden Sie einen Kategorienamen aus categories.yaml oder einen numerischen Kategoriepfad."
-
-  _click_category_dialog_level:
-    "Category dialog has no unique match for '%(category)s' at path segment '%(segment)s'. Offered choices: %(offered)s": "Im Kategorie-Dialog gibt es für '%(category)s' auf Pfadstufe '%(segment)s' keine eindeutige Auswahl. Angezeigte Optionen: %(offered)s"
-
-  _set_category_in_dialog:
-    "Category dialog cannot resolve the configured category path '%s' to visible labels.": "Der Kategorie-Dialog kann den konfigurierten Kategorienpfad '%s' nicht in sichtbare Bezeichnungen auflösen."
-    "Category dialog did not select the requested leaf '%s'.": "Der Kategorie-Dialog hat die gewünschte Unterkategorie '%s' nicht ausgewählt."
-    "Category dialog does not have one unique apply button for '%s'.": "Der Kategorie-Dialog hat für '%s' keine eindeutige Schaltfläche zum Übernehmen."
-    "Category dialog remained open after applying '%s'.": "Der Kategorie-Dialog blieb nach dem Übernehmen von '%s' geöffnet."
+    "Zip-derived city ('%s') did not converge to expected location: %s": "Aus der PLZ abgeleitete Stadt ('%s') hat sich nicht auf den erwarteten Ort eingestellt: %s"
+    "ad-city is a <input readonly>, derived value converged to target '%s'.": "ad-city ist ein <input readonly>, abgeleiteter Wert entspricht dem Zielort '%s'."
 
   resolve_category_suggestions:
     ? "Category suggestion picker shown, but no segment of configured path '%(category)s' matched the offered suggestions [%(offered)s]. Update the ad's 'category' to an offered ID or a valid full path."
@@ -417,8 +487,16 @@ kleinanzeigen_bot/publishing_form.py:
     "Category suggestion picker: selected value=%s (matched path segment).": "Kategorievorschlag-Auswahl: Wert=%s ausgewählt (passendes Pfad-Segment)."
     "Category suggestion picker element found but no radio suggestions rendered after waiting.": "Kategorievorschlag-Auswahl gefunden, aber auch nach dem Warten wurden keine Radio-Vorschläge gerendert."
 
+  _can_keep_existing_images:
+    " -> no image fingerprint from a previous publish/update, re-uploading all images": " -> Kein Bild-Fingerabdruck von einer früheren Veröffentlichung/Aktualisierung vorhanden, lade alle Bilder neu hoch"
+    " -> images changed since the last publish/update, re-uploading all images": " -> Bilder haben sich seit der letzten Veröffentlichung/Aktualisierung geändert, lade alle Bilder neu hoch"
+    " -> edit form shows %d image(s) but %d are configured, re-uploading all images": " -> Bearbeitungsformular zeigt %d Bild(er), konfiguriert sind aber %d, lade alle Bilder neu hoch"
+    " -> images unchanged since the last publish/update, keeping %d image(s) already online": " -> Bilder seit der letzten Veröffentlichung/Aktualisierung unverändert, behalte %d bereits online vorhandene(s) Bild(er)"
+
   fill_image_section:
     "Image cleanup failed before upload. Removed %(removed)d of %(total)d existing images.": "Bildbereinigung vor dem Hochladen fehlgeschlagen. %(removed)d von %(total)d vorhandenen Bildern wurden entfernt."
+    " -> %d existing image marker(s) survived removal; treating the current form state as the baseline": " -> %d vorhandene Bildmarker wurden beim Entfernen nicht entfernt; der aktuelle Formularzustand wird als Ausgangswert verwendet"
+    " -> could not verify image removals after cleanup; assuming the previous images are still attached": " -> Bildentfernungen nach der Bereinigung konnten nicht geprüft werden; es wird angenommen, dass die bisherigen Bilder noch angehängt sind"
     " -> removed %d existing image(s) before upload": " -> %d vorhandene Bilder vor dem Hochladen entfernt"
 
   set_pricing_fields:
@@ -433,7 +511,8 @@ kleinanzeigen_bot/publishing_form.py:
     " -> waiting for %s to be processed...": " -> Warte auf Verarbeitung von %s..."
     " -> all images uploaded successfully": " -> Alle Bilder erfolgreich hochgeladen"
     "Image upload timeout exceeded": "Zeitüberschreitung beim Hochladen der Bilder"
-    "Not all images were uploaded within timeout. Expected %(expected)d, found %(found)d processed images.": "Nicht alle Bilder wurden innerhalb der Zeitüberschreitung hochgeladen. Erwartet: %(expected)d, gefunden: %(found)d verarbeitete Bilder."
+    ? "Not all images were uploaded within timeout. Expected %(expected)d, found %(found)d processed images. The form currently shows %(form)d populated image marker(s)."
+    : "Nicht alle Bilder wurden innerhalb der Zeitüberschreitung hochgeladen. Erwartet: %(expected)d, gefunden: %(found)d verarbeitete Bilder. Das Formular zeigt derzeit %(form)d belegte Bildmarker."
 
   check_thumbnails_uploaded:
     " -> %d of %d images processed": " -> %d von %d Bildern verarbeitet"
@@ -460,6 +539,9 @@ kleinanzeigen_bot/publishing_form.py:
     "Shipping fieldset is rendered, but the pickup radio is missing; page may not be fully loaded.": "Das Versand-Fieldset wird gerendert, aber die Abholungs-Option fehlt; die Seite wurde möglicherweise nicht vollständig geladen."
     "Failed to set shipping attribute for type '%s'!": "Fehler beim setzen des Versandattributs für den Typ '%s'!"
 
+  _set_configured_shipping_options:
+    "Category '%s' does not offer shipping. Choose a category with shipping or set shipping_type: PICKUP.": "Die Kategorie '%s' bietet keinen Versand an. Wähle eine Kategorie mit Versand oder setze shipping_type: PICKUP."
+
   set_shipping:
     ? "Individual shipping (shipping_costs) is no longer supported. Remove shipping_costs and configure predefined 'shipping_options' instead."
     : "Individueller Versand (shipping_costs) wird nicht mehr unterstützt. Entferne shipping_costs und konfiguriere stattdessen vordefinierte 'shipping_options'."
@@ -477,6 +559,7 @@ kleinanzeigen_bot/publishing_form.py:
     "Unable to select condition [%s]": "Zustand [%s] konnte nicht ausgewählt werden"
     "Failed to set attribute '%s'": "Fehler beim Setzen des Attributs '%s'"
     "No condition radio matched values %(values)s": "Keine Zustand-Auswahl passt zu den Werten %(values)s"
+    "Condition dialog trigger button not found": "Auslöser-Button für Zustandsdialog nicht gefunden"
     "Condition dialog did not open": "Zustandsdialog wurde nicht geöffnet"
     "Condition dialog label not found": "Label im Zustandsdialog nicht gefunden"
 
@@ -516,18 +599,49 @@ kleinanzeigen_bot/publishing_persistence.py:
 #################################################
 kleinanzeigen_bot/publishing_submission.py:
 #################################################
+  submit_draft:
+    "Could not find draft button": "Schaltfläche „Entwurf speichern“ nicht gefunden"
+    "draft may have been saved; check your drafts before retrying": "Entwurf wurde möglicherweise gespeichert; prüfe deine Entwürfe, bevor du es erneut versuchst"
+
   _try_recover_ad_id_from_published_ads:
-    "Published-ad ID recovery skipped because the pre-submit list was incomplete": "Wiederherstellung der Anzeigen-ID übersprungen, weil die Liste vor dem Absenden unvollständig war"
+    "Published-ad ID recovery skipped because the pre-submit baseline is unavailable or no longer reliable": "Wiederherstellung der Anzeigen-ID übersprungen, weil der Ausgangsbestand vor dem Absenden fehlt oder nicht mehr verlässlich ist"
     "Published-ad ID recovery was ambiguous for '%s'; refusing candidate IDs: %s": "Wiederherstellung der Anzeigen-ID für '%s' war mehrdeutig; mögliche IDs werden abgelehnt: %s"
 
-  _click_submit_button:
+  _find_submit_button:
     "Could not find submit button": "Absenden-Button konnte nicht gefunden werden"
 
-  submit_and_confirm_ad:
+  _click_final_submit_button:
+    "Could not find submit button": "Absenden-Button konnte nicht gefunden werden"
+    "submission may have succeeded before failure": "Die Anzeige wurde möglicherweise bereits vor dem Fehler veröffentlicht"
+
+  _click_submit_button:
+    "Could not continue to package selection; the ad was not published": "Die Paketauswahl konnte nicht geöffnet werden; die Anzeige wurde nicht veröffentlicht"
+    "submission may have succeeded before failure": "Die Anzeige wurde möglicherweise bereits vor dem Fehler veröffentlicht"
+
+  _submit_free_basis_package:
+    "The free Basis package could not be verified; the ad was not published": "Das kostenlose Basis-Paket konnte nicht bestätigt werden; die Anzeige wurde nicht veröffentlicht"
+    "submission may have succeeded before failure": "Die Anzeige wurde möglicherweise bereits vor dem Fehler veröffentlicht"
+
+  _require_interactive_terminal:
+    ? "Manual package selection requires an interactive terminal; configure publishing.package_selection: BASIS for automatic free-package publication"
+    : "Die manuelle Paketauswahl benötigt ein interaktives Terminal; für die automatische Veröffentlichung mit dem kostenlosen Paket publishing.package_selection: BASIS konfigurieren"
+
+  _wait_for_manual_package_submission:
+    "Manual package publication was not confirmed; check your listings before retrying": "Die manuelle Veröffentlichung wurde nicht bestätigt; bitte vor einem erneuten Versuch die Anzeigen prüfen"
+    "Choose a package and finish publishing in the browser, then press Enter to continue...": "Ein Paket auswählen und die Anzeige im Browser veröffentlichen, anschließend Enter drücken..."
+
+  _wait_for_package:
+    "Ad form validation failed: %s": "Validierung des Anzeigenformulars fehlgeschlagen: %s"
+
+  _handle_post_submit_prompts:
     "############################################": "############################################"
     "Dismissing upsell dialog...": "Upsell-Dialog schließen..."
     "# Payment form detected! Please proceed with payment.": "# Bestellformular gefunden! Bitte mit der Bezahlung fortfahren."
     "Press a key to continue...": "Eine Taste drücken, um fortzufahren..."
+
+  submit_and_confirm_ad:
+    "Post-submit confirmation failed (%s): %s; attempting success-page and tracking recovery": "Bestätigung nach dem Absenden fehlgeschlagen (%s): %s; Wiederherstellung über Erfolgsseite und Trackingdaten wird versucht"
+    "Ad form validation failed: %s": "Validierung des Anzeigenformulars fehlgeschlagen: %s"
     "Confirmation page redirected too fast; extracted ad ID %s from page tracking data": "Bestätigungsseite wurde zu schnell weitergeleitet; Anzeigen-ID %s aus Seiten-Trackingdaten extrahiert"
     "Confirmation page exposed no ad ID; recovered ad ID %s from the published ads list": "Bestätigungsseite enthielt keine Anzeigen-ID; Anzeigen-ID %s aus der Liste veröffentlichter Anzeigen wiederhergestellt"
     "Update confirmation page exposed no ad ID; using configured ad ID %s": "Update-Bestätigungsseite enthielt keine Anzeigen-ID; konfigurierte Anzeigen-ID %s wird verwendet"
@@ -543,14 +657,34 @@ kleinanzeigen_bot/delete_flow.py:
     "DONE: Deleted %s of %s": "FERTIG: %s von %s gelöscht"
     "ad": "Anzeige"
     " -> SKIPPED: title-based deletion requires a complete published ads list: %s": " -> ÜBERSPRUNGEN: titelbasierte Löschung erfordert eine vollständige Liste veröffentlichter Anzeigen: %s"
+    "Could not check ad IDs against your account, deleting by ID without the check: %s": "Anzeigen-IDs konnten nicht mit Ihrem Konto abgeglichen werden, Löschen per ID erfolgt ohne Prüfung: %s"
+    " -> SKIPPED: ad '%s' (ID: %s) is not listed in your account": " -> ÜBERSPRUNGEN: Anzeige '%s' (ID: %s) ist nicht in Ihrem Konto gelistet"
+    "Skipped %s not listed in your account (IDs: %s); their local files were left unchanged": "%s übersprungen, die nicht in Ihrem Konto gelistet sind (IDs: %s); ihre lokalen Dateien bleiben unverändert"
+    " -> FAILED: could not delete ad '%s' (ID: %s): %s": " -> FEHLGESCHLAGEN: Anzeige '%s' (ID: %s) konnte nicht gelöscht werden: %s"
+    "Failed to delete %s": "Löschen fehlgeschlagen bei %s"
+
+  delete_all_online_ads:
+    "ad": "Anzeige"
+    "Found %s online to delete": "%s online zum Löschen gefunden"
+    "############################################": "############################################"
+    "DONE: No ads to delete found.": "FERTIG: Keine zu löschenden Anzeigen gefunden."
+    "Skipping online ad with invalid id: %r": "Online-Anzeige mit ungültiger ID wird übersprungen: %r"
+    "Processing %s/%s: '%s' (ID: %s)...": "Verarbeite %s/%s: '%s' (ID: %s)..."
+    " -> FAILED: could not delete ad '%s' (ID: %s): %s": " -> FEHLGESCHLAGEN: Anzeige '%s' (ID: %s) konnte nicht gelöscht werden: %s"
+    "DONE: Deleted %s of %s": "FERTIG: %s von %s gelöscht"
+    "Failed to delete %s": "Löschen fehlgeschlagen bei %s"
+
+  _fetch_csrf_token:
+    "Expected CSRF Token not found in HTML content!": "Erwartetes CSRF-Token wurde im HTML-Inhalt nicht gefunden!"
+
+  _request_delete:
+    " -> SUCCESS: deleted ad '%s' (ID: %s)": " -> ERFOLG: Anzeige '%s' (ID: %s) gelöscht"
+    " -> ad %s not found (status %s), may have been removed already": " -> Anzeige %s nicht gefunden (Status %s), möglicherweise bereits entfernt"
 
   delete_ad:
     "Deleting ad '%s' if already present...": "Lösche Anzeige '%s', falls bereits vorhanden..."
-    "Expected CSRF Token not found in HTML content!": "Erwartetes CSRF-Token wurde im HTML-Inhalt nicht gefunden!"
     " -> SKIPPED: no published ad matched '%s' for deletion": " -> ÜBERSPRUNGEN: Keine veröffentlichte Anzeige '%s' zum Löschen gefunden"
     " -> SKIPPED: title '%s' matched multiple published ads (%s); delete by ID instead": " -> ÜBERSPRUNGEN: Titel '%s' passt zu mehreren veröffentlichten Anzeigen (%s); stattdessen per ID löschen"
-    " -> SUCCESS: deleted ad '%s' (ID: %s)": " -> ERFOLG: Anzeige '%s' (ID: %s) gelöscht"
-    " -> ad %s not found (status %s), may have been removed already": " -> Anzeige %s nicht gefunden (Status %s), möglicherweise bereits entfernt"
 
 #################################################
 kleinanzeigen_bot/bulk_ad_actions.py:
@@ -580,11 +714,16 @@ kleinanzeigen_bot/extend_flow.py:
   _extend_ad:
     "Extending ad '%s' (ID: %s)...": "Verlängere Anzeige '%s' (ID: %s)..."
     " -> FAILED: Could not find extend button for ad ID %s": " -> FEHLER: 'Verlängern'-Button für Anzeigen-ID %s nicht gefunden"
-    " -> No confirmation dialog found, extension may have completed directly": " -> Kein Bestätigungsdialog gefunden"
     " -> SUCCESS: ad extended with ID %s": " -> ERFOLG: Anzeige mit ID %s verlängert"
     " -> FAILED: Timeout while extending ad '%s': %s": " -> FEHLER: Zeitüberschreitung beim Verlängern der Anzeige '%s': %s"
     " -> FAILED: Could not persist extension for ad '%s': %s": " -> FEHLER: Verlängerung der Anzeige '%s' konnte nicht gespeichert werden: %s"
     "Found extend button on page %s": "'Verlängern'-Button auf Seite %s gefunden"
+    " -> FAILED: Could not confirm the free extension option for ad ID %s": " -> FEHLER: Kostenlose Verlängerungsoption für Anzeigen-ID %s konnte nicht bestätigt werden"
+    " -> FAILED: Previous extension message did not disappear for ad ID %s": " -> FEHLER: Meldung der vorherigen Verlängerung ist für Anzeigen-ID %s nicht verschwunden"
+    " -> FAILED: Neither the extension choice dialog nor a success message appeared for ad ID %s": " -> FEHLER: Für Anzeigen-ID %s erschien weder der Auswahldialog noch eine Erfolgsmeldung"
+
+  _confirm_free_extension:
+    " -> Extension choice dialog not handled (%s)": " -> Auswahldialog zum Verlängern nicht bearbeitet (%s)"
 
   report_missing:
     " -> FAILED: Could not find extend button for ad ID %s": " -> FEHLER: 'Verlängern'-Button für Anzeigen-ID %s nicht gefunden"
@@ -620,14 +759,66 @@ kleinanzeigen_bot/reserve_flow.py:
     " -> FAILED: Could not find '%s' button for ad ID %s": " -> FEHLER: '%s'-Button für Anzeigen-ID %s nicht gefunden"
 
 #################################################
+kleinanzeigen_bot/status_sync.py:
+#################################################
+  select_ads_to_sync:
+    " -> SKIPPED: ad [%s] has no ID (not published yet)": " -> ÜBERSPRUNGEN: Anzeige [%s] hat keine ID (noch nicht veröffentlicht)"
+    "No local ad file found for ID %s": "Keine lokale Anzeigendatei für ID %s gefunden"
+
+  _sync_ad:
+    " -> FAILED: could not re-read ad [%s]: %s": " -> FEHLER: Anzeige [%s] konnte nicht erneut gelesen werden: %s"
+    " -> SKIPPED: ad [%s] changed its ID since it was loaded; run sync-status again": " -> ÜBERSPRUNGEN: Anzeige [%s] hat seit dem Laden ihre ID geändert; sync-status erneut ausführen"
+    " -> ad [%s] (ID: %s): invalid expiry date from kleinanzeigen.de: %s; keeping the local value": " -> Anzeige [%s] (ID: %s): ungültiges Ablaufdatum von kleinanzeigen.de: %s; der lokale Wert bleibt erhalten"
+    " -> UNCHANGED: ad [%s] (ID: %s)": " -> UNVERÄNDERT: Anzeige [%s] (ID: %s)"
+    " -> FAILED: could not save ad [%s]: %s": " -> FEHLER: Anzeige [%s] konnte nicht gespeichert werden: %s"
+    " -> UPDATED: ad [%s] (ID: %s): state %s -> %s, expires %s -> %s": " -> AKTUALISIERT: Anzeige [%s] (ID: %s): Status %s -> %s, Ablaufdatum %s -> %s"
+
+  sync_ad_status:
+    "Skipping online ad with non-numeric id: %s": "Überspringe Online-Anzeige mit nicht-numerischer ID: %s"
+    " -> NOT FOUND ONLINE: ad [%s] (ID: %s) is not listed in your account; local file left unchanged": " -> ONLINE NICHT GEFUNDEN: Anzeige [%s] (ID: %s) ist nicht in Ihrem Konto gelistet; lokale Datei bleibt unverändert"
+    "Online ad %s ('%s') has no local ad file.": "Online-Anzeige %s ('%s') hat keine lokale Anzeigendatei."
+    "Use 'download --ads=new' to download online ads that have no local ad file.": "Mit 'download --ads=new' werden Online-Anzeigen ohne lokale Anzeigendatei heruntergeladen."
+    "############################################": "############################################"
+    "DONE: Checked %s: %s updated, %s unchanged, %s not found online, %s failed": "FERTIG: %s geprüft: %s aktualisiert, %s unverändert, %s online nicht gefunden, %s fehlgeschlagen"
+    "ad": "Anzeige"
+    "Failed to save %s": "Speichern fehlgeschlagen für %s"
+
+#################################################
+kleinanzeigen_bot/ad_drafts.py:
+#################################################
+  fetch_ad_drafts:
+    "Could not determine the account id required to load online drafts.": "Die zum Laden der Online-Entwürfe benötigte Konto-ID konnte nicht ermittelt werden."
+    "Unexpected response when loading online drafts.": "Unerwartete Antwort beim Laden der Online-Entwürfe."
+
+  draft_to_ad_config:
+    "Draft %s: skipping unknown shipping option %s.": "Entwurf %s: Überspringe unbekannte Versandoption %s."
+
+  _download_image_sync:
+    "Failed to download image %s: %s": "Fehler beim Herunterladen des Bildes %s: %s"
+
+  _save_draft:
+    "Saved draft '%s' with %s to: %s": "Entwurf '%s' mit %s gespeichert unter: %s"
+    "image": "Bild"
+
+  download_ad_drafts:
+    "Loading online drafts...": "Lade Online-Entwürfe..."
+    "Loading online drafts failed: %s": "Laden der Online-Entwürfe fehlgeschlagen: %s"
+    "Online drafts found: %d": "Gefundene Online-Entwürfe: %d"
+    "Draft %s was already imported to %s. Skipping it to keep local changes.": "Entwurf %s wurde bereits nach %s importiert. Überspringe ihn, um lokale Änderungen zu erhalten."
+    "Draft %s was not saved because an image could not be downloaded. It will be retried on the next run.": "Entwurf %s wurde nicht gespeichert, weil ein Bild nicht heruntergeladen werden konnte. Er wird beim nächsten Lauf erneut versucht."
+    "Failed to save draft %s. Skipping it.": "Fehler beim Speichern des Entwurfs %s. Überspringe ihn."
+    "DONE: saved %d new drafts. Complete them, rename them to *.yaml and set 'active: true' to publish them.": "FERTIG: %d neue Entwürfe gespeichert. Vervollständige sie, benenne sie in *.yaml um und setze 'active: true', um sie zu veröffentlichen."
+
+#################################################
 kleinanzeigen_bot/download_flow.py:
 #################################################
   download_ads:
     "Ads download directory: %s": "Anzeigen-Download-Verzeichnis: %s"
+    "Drafts download directory: %s": "Entwürfe-Download-Verzeichnis: %s"
     "Scanning ad overview for navigation URLs...": "Suche Navigations-URLs in Anzeigenübersicht..."
     "Found %s.": "%s gefunden."
     "ad URL": "Anzeigen-URL"
-    "Invalid ads selector: %s. Use 'all', 'new', or comma-separated numeric IDs.": "Ungültiger Anzeigen-Selektor: %s. Verwende 'all', 'new', oder kommagetrennte numerische IDs."
+    "Invalid ads selector: %s. Use 'all', 'new', 'drafts', or comma-separated numeric IDs.": "Ungültiger Anzeigen-Selektor: %s. Verwende 'all', 'new', 'drafts', oder kommagetrennte numerische IDs."
 
   _fetch_published_ads_by_id:
     "Fetching ad metadata (status, expiry dates)...": "Lade Anzeigen-Metadaten (Status, Ablaufdaten)..."
@@ -734,9 +925,6 @@ kleinanzeigen_bot/ad_loading.py:
   _prepare_selected_ad_entry:
     "-> property [description] not specified @ [%s]": "-> Eigenschaft [description] nicht angegeben @ [%s]"
 
-  resolve_ad_category:
-    "Category [%s] unknown. Using category [%s] with ID [%s] instead.": "Kategorie [%s] unbekannt. Verwende stattdessen Kategorie [%s] mit ID [%s]."
-
   resolve_ad_images:
     "Unsupported image file type [%s]": "Nicht unterstütztes Bildformat [%s]"
     "No images found for given file patterns %s at %s": "Keine Bilder für die Dateimuster %s in %s gefunden"
@@ -780,6 +968,20 @@ kleinanzeigen_bot/price_reduction.py:
   _apply_price_reduction_decision:
     "Auto price reduction applied for [%s]: %s -> %s after %s reduction cycles": "Automatische Preisreduzierung für [%s] angewendet: %s -> %s nach %s Reduktionszyklen"
     "Auto price reduction kept price %s for [%s] after attempting %s reduction cycles": "Automatische Preisreduzierung hat Preis %s für [%s] beibehalten nach dem Versuch von %s Reduktionszyklen"
+
+#################################################
+kleinanzeigen_bot/category_picker.py:
+  _pick_by_name:
+    "Category '%(text)s': '%(name)s' is not unique or not offered by Kleinanzeigen. Offered values: %(offered)s": "Kategorie '%(text)s': '%(name)s' ist nicht eindeutig oder wird von Kleinanzeigen nicht angeboten. Angebotene Werte: %(offered)s"
+
+  resolve_category_text:
+    "Category '%s' has more levels than Kleinanzeigen offers.": "Die Kategorie '%s' hat mehr Ebenen, als Kleinanzeigen anbietet."
+
+  _tree_labels:
+    "Category '%s' is not offered by Kleinanzeigen any more. Offered categories: %s": "Die Kategorie '%s' wird von Kleinanzeigen nicht mehr angeboten. Angebotene Kategorien: %s"
+  category_picker_labels:
+    "Category value '%s' is not offered under category '%s' any more. Offered values: %s": "Der Kategoriewert '%s' wird unter der Kategorie '%s' nicht mehr angeboten. Angebotene Werte: %s"
+    "Category value '%s' is not offered under '%s' any more. Offered values: %s": "Der Kategoriewert '%s' wird unter '%s' nicht mehr angeboten. Angebotene Werte: %s"
 
 #################################################
 kleinanzeigen_bot/extract.py:
@@ -848,7 +1050,15 @@ kleinanzeigen_bot/extract.py:
     "Could not remove staging directory %s: %s": "Konnte Staging-Verzeichnis %s nicht entfernen: %s"
 
   _extract_ad_page_info:
+    ? "Ad %s: no predefined shipping option could be extracted. Saved with sell_directly=false; review shipping_options before enabling direct purchase."
+    : "Anzeige %s: Keine vordefinierte Versandoption konnte ermittelt werden. Mit sell_directly=false gespeichert; shipping_options vor dem Aktivieren von Direkt kaufen prüfen."
     "Could not extract creation date from any selector or Astro component data.": "Erstellungsdatum konnte weder über Selektoren noch über Astro-Komponentendaten extrahiert werden."
+    ? "Ad %s: neither BelenConf nor the anonymous fallback delivered ad dimensions; category attributes may stay incomplete and publishing can fail."
+    : "Für Anzeige %s haben weder BelenConf noch der anonyme Fallback Anzeigen-Dimensionen geliefert; Kategorie-Attribute können unvollständig bleiben und das Veröffentlichen kann fehlschlagen."
+
+  _fetch_anonymous_ad_dimensions:
+    "Ad %s: anonymous fallback request failed.": "Anonymer Fallback-Abruf für Anzeige %s fehlgeschlagen."
+    "Ad %s: anonymous fallback response contains no usable ad dimensions.": "Die Antwort des anonymen Fallbacks für Anzeige %s enthält keine verwendbaren Anzeigen-Dimensionen."
 
   _extract_contact_from_ad_page:
     "No street given in the contact.": "Keine Straße in den Kontaktdaten angegeben."
@@ -860,6 +1070,12 @@ kleinanzeigen_bot/extract.py:
     "Falling back to legacy breadcrumb selectors; collected ids: %s": "Weiche auf ältere Breadcrumb-Selektoren aus; gesammelte IDs: %s"
     "Legacy breadcrumb selectors not found within %.1f seconds (collected ids: %s)": "Ältere Breadcrumb-Selektoren nicht innerhalb von %.1f Sekunden gefunden (gesammelte IDs: %s)"
     "Unable to locate breadcrumb fallback selectors within %(seconds).1f seconds.": "Ältere Breadcrumb-Selektoren konnten nicht innerhalb von %(seconds).1f Sekunden gefunden werden."
+
+  _extract_pricing_info_from_ad_page:
+    "Price element is empty and no price data was found; using price type NOT_APPLICABLE": "Preisfeld ist leer und es wurden keine Preisdaten gefunden; verwende Preistyp NOT_APPLICABLE"
+
+  _extract_shipping_options_from_edit_form:
+    "Ad %s: shipping options read from edit form: %s": "Anzeige %s: Versandoptionen aus dem Bearbeitungsformular gelesen: %s"
 
   _extract_sell_directly_from_ad_page:
     "Could not extract ad ID from URL: %s": "Konnte Anzeigen-ID nicht aus der URL extrahieren: %s"
@@ -893,9 +1109,7 @@ kleinanzeigen_bot/utils/dicts.py:
   load_dict_if_exists:
     "Loading %s[%s]...": "Lade %s[%s]..."
     "Unsupported file type. The filename \"%s\" must end with *.json, *.yaml, or *.yml": "Nicht unterstützter Dateityp. Der Dateiname \"%s\" muss mit *.json, *.yaml oder *.yml enden"
-  save_dict:
-    "Saving [%s]...": "Speichere [%s]..."
-  save_commented_model:
+  _atomic_text_writer:
     "Saving [%s]...": "Speichere [%s]..."
   load_dict_from_module:
     "Loading %s[%s.%s]...": "Lade %s[%s.%s]..."
@@ -1058,6 +1272,19 @@ kleinanzeigen_bot/utils/web_scraping_mixin.py:
     "Selected viewport size became invalid during parsing: %s": "Ausgewählte Fenstergröße wurde beim Auswerten ungültig: %s"
     "Screen-aware viewport: %s jittered to %s (avail %dx%d)": "Bildschirmgerechte Fenstergröße: %s mit Zufallsabweichung auf %s (verfügbar: %dx%d)"
 
+  _effective_viewport_width:
+    "Could not determine effective viewport width: %s": "Effektive Breite des Anzeigebereichs konnte nicht ermittelt werden: %s"
+
+  _warn_if_viewport_too_narrow:
+    "Browser viewport is only %d pixels wide; kleinanzeigen.de serves its mobile layout below %d pixels.": "Der Anzeigebereich des Browsers ist nur %d Pixel breit; kleinanzeigen.de liefert unterhalb von %d Pixeln das Mobil-Layout aus."
+    ? "In the mobile layout the page header is not rendered; elements inside it are still found but cannot be clicked, which can make the login navigation time out."
+    : "Im Mobil-Layout wird die Kopfzeile der Seite nicht dargestellt; Elemente darin werden zwar gefunden, lassen sich aber nicht anklicken, wodurch die Anmelde-Navigation in eine Zeitüberschreitung laufen kann."
+    "Possible remedies:": "Mögliche Abhilfen:"
+    "1. Browser window of at least %d pixels width (recommended: %d or more)": "1. Browserfenster mit mindestens %d Pixeln Breite (empfohlen: %d oder mehr)"
+    "2. Explicit size via browser.arguments, e.g. --window-size=%d,1080": "2. Feste Größe über browser.arguments, z.B. --window-size=%d,1080"
+    "3. Entries in humanization.viewport_sizes of at least %d pixels width": "3. Einträge in humanization.viewport_sizes mit mindestens %d Pixeln Breite"
+    "4. Larger display geometry for headless/Xvfb/VNC setups, e.g. Xvnc -geometry %dx1080": "4. Größere Bildschirmgeometrie bei Headless-/Xvfb-/VNC-Setups, z.B. Xvnc -geometry %dx1080"
+
   _apply_viewport_size:
     "Applied randomized browser window size: %dx%d": "Zufällige Browser-Fenstergröße angewendet: %dx%d"
     "Viewport resize failed via CDP: %s": "Größenänderung des Browserfensters über CDP fehlgeschlagen: %s"
@@ -1074,6 +1301,9 @@ kleinanzeigen_bot/utils/web_scraping_mixin.py:
   _add_browser_extensions:
     " -> Adding Browser extension: [%s]": " -> Füge Browser-Erweiterung hinzu: [%s]"
 
+  web_apply:
+    "Script in the page failed: %s": "Skript in der Seite fehlgeschlagen: %s"
+
   web_check:
     "Unsupported attribute: %s": "Nicht unterstütztes Attribut: %s"
 
@@ -1082,6 +1312,9 @@ kleinanzeigen_bot/utils/web_scraping_mixin.py:
 
   web_select_button_combobox:
     "Option '%(value)s' not found in button combobox '%(id)s'": "Option '%(value)s' nicht in Button-Combobox '%(id)s' gefunden"
+
+  reset_ad_overview_state:
+    "Could not reset the stored ad overview page and search: %s": "Gespeicherte Seite und Suche der Anzeigenübersicht konnten nicht zurückgesetzt werden: %s"
 
   web_select_combobox:
     "Combobox selected '%(actual)s' instead of '%(expected)s'": "Combobox hat '%(actual)s' statt '%(expected)s' ausgewählt"
@@ -1099,6 +1332,7 @@ kleinanzeigen_bot/utils/web_scraping_mixin.py:
     "Navigating to page %s...": "Navigiere zu Seite %s..."
     "Last page reached (next button is disabled).": "Letzte Seite erreicht (Weiter-Button ist deaktiviert)."
     "No pagination controls found. Assuming last page.": "Keine Paginierungssteuerung gefunden. Es wird von der letzten Seite ausgegangen."
+    "Stopped after %s ad overview pages (safety limit); further pages were not processed.": "Nach %s Seiten der Anzeigenübersicht gestoppt (Sicherheitslimit); weitere Seiten wurden nicht verarbeitet."
 
   web_set_input_value:
     "web_set_input_value: element '%(id)s' not found in DOM (TOCTOU race)": "web_set_input_value: Element '%(id)s' nicht im DOM gefunden (TOCTOU Race)"

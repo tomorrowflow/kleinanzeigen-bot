@@ -6,10 +6,12 @@ import asyncio
 import errno
 import shutil
 import stat
+from http.client import IncompleteRead
 from pathlib import Path
 from typing import Any, Final, TypedDict, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 from urllib.error import URLError
+from urllib.request import Request
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -84,6 +86,31 @@ def test_extractor(browser_mock:MagicMock, test_bot_config:Config) -> extract_mo
         - test_bot_config: Used to initialize the extractor with a valid configuration
     """
     return extract_module.AdExtractor(browser_mock, test_bot_config, Path("downloaded-ads"))
+
+
+class TestDependentCategorySegment:
+    """#1388: the value of the dependent picker attribute becomes the fourth category path segment."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("category", "attributes", "options", "expected"), [
+        pytest.param("161/227/playstation", {"pc_videospiele.platform": "playstation_4"},
+                     [("playstation_5", "PlayStation 5"), ("playstation_4", "PlayStation 4")], "161/227/playstation/playstation_4", id = "match"),
+        pytest.param("161/227/playstation", {"art_s": "playstation"}, [("playstation_4", "PlayStation 4")], "161/227/playstation", id = "no-value-on-ad"),
+        pytest.param("17/23/actionfiguren", {"art_s": "actionfiguren"}, [], "17/23/actionfiguren", id = "no-further-level"),
+    ])
+    async def test_appends_matching_dependent_value(
+        self, test_extractor:extract_module.AdExtractor,
+        category:str, attributes:dict[str, str], options:list[tuple[str, str]], expected:str,
+    ) -> None:
+        with patch("kleinanzeigen_bot.category_picker.dependent_picker_options", new_callable = AsyncMock, return_value = options):
+            assert await test_extractor._with_dependent_category_segment(category, attributes) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("category", ["161/227", "161/227/playstation/playstation_4"])
+    async def test_leaves_other_path_lengths_alone_without_requests(self, test_extractor:extract_module.AdExtractor, category:str) -> None:
+        with patch("kleinanzeigen_bot.category_picker.dependent_picker_options", new_callable = AsyncMock) as options:
+            assert await test_extractor._with_dependent_category_segment(category, {"x": "playstation_4"}) == category
+        options.assert_not_awaited()
 
 
 class TestAdExtractorBasics:
@@ -255,6 +282,167 @@ class TestAdExtractorPricing:
             assert price is None
             assert price_type == "NOT_APPLICABLE"
 
+    @pytest.mark.parametrize("web_text_result", ["", "\n    ", TimeoutError], ids = ["empty", "whitespace", "missing"])
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_extract_pricing_from_real_island_props_fixture(
+        self, test_extractor:extract_module.AdExtractor, web_text_result:str | type[TimeoutError]
+    ) -> None:
+        """Real saved redesigned-page props restore the price when #viewad-price is empty or missing."""
+        island_props = _load_astro_props_fixture("astro_ad_props_pickup.json")
+        assert island_props["price"] == [0, {"amount": [0, 120], "type": [0, "NEGOTIABLE"]}]
+
+        web_text_mock = (
+            AsyncMock(side_effect = web_text_result) if web_text_result is TimeoutError else AsyncMock(return_value = web_text_result)
+        )
+        web_probe_mock = AsyncMock(return_value = None if web_text_result is TimeoutError else MagicMock())
+        with patch.object(test_extractor, "web_text", web_text_mock), patch.object(test_extractor, "web_probe", web_probe_mock):
+            price, price_type = await test_extractor._extract_pricing_info_from_ad_page(island_props = island_props)
+
+        if web_text_result is TimeoutError:
+            web_text_mock.assert_not_awaited()  # absent legacy element is decided by one quick probe (#1287)
+
+        assert price == 120
+        assert price_type == "NEGOTIABLE"
+
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_extract_pricing_give_away_from_island_when_price_element_empty(self, test_extractor:extract_module.AdExtractor) -> None:
+        """Give-away pricing ignores an incidental numeric island amount."""
+        island_props:dict[str, Any] = {"price": [0, {"amount": [0, 0], "type": [0, "GIVE_AWAY"]}]}
+        with (
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = ""),
+            patch.object(test_extractor, "web_probe", new_callable = AsyncMock, return_value = MagicMock()),
+        ):
+            price, price_type = await test_extractor._extract_pricing_info_from_ad_page(island_props = island_props)
+
+        assert price is None
+        assert price_type == "GIVE_AWAY"
+
+    @pytest.mark.parametrize(
+        ("amount", "price_type"),
+        [
+            (None, "FIXED"),
+            (None, []),
+            (None, {}),
+        ],
+        ids = ["fixed-without-amount", "list-type", "dict-type"],
+    )
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_extract_pricing_normalizes_invalid_island_data(
+        self,
+        test_extractor:extract_module.AdExtractor,
+        amount:int | None,
+        price_type:Any,
+    ) -> None:
+        """Malformed island pricing yields a model-compatible no-price fallback."""
+        island_props:dict[str, Any] = {"price": [0, {"amount": [0, amount], "type": [0, price_type]}]}
+        with (
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = ""),
+            patch.object(test_extractor, "web_probe", new_callable = AsyncMock, return_value = MagicMock()),
+        ):
+            price, extracted_price_type = await test_extractor._extract_pricing_info_from_ad_page(island_props = island_props)
+
+        assert price is None
+        assert extracted_price_type == "NOT_APPLICABLE"
+
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_extract_pricing_empty_element_without_island_data(
+        self,
+        test_extractor:extract_module.AdExtractor,
+        caplog:pytest.LogCaptureFixture,
+    ) -> None:
+        """An empty #viewad-price without island data yields NOT_APPLICABLE and emits a warning."""
+        with (
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = ""),
+            caplog.at_level("WARNING"),
+        ):
+            price, price_type = await test_extractor._extract_pricing_info_from_ad_page(island_props = {})
+
+        assert price is None
+        assert price_type == "NOT_APPLICABLE"
+        assert any(record.name == extract_module.__name__ and record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.unit
+class TestAdExtractorLegacyProbes:
+    """Legacy lookups on redesigned pages fail fast instead of waiting for the full timeout (#1287)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("has_island_fallback", "probe_result", "expect_probe", "expect_timeout"),
+        [
+            (False, None, False, False),
+            (True, None, True, True),
+            (True, "element", True, False),
+        ],
+        ids = ["no-island-fallback-no-probe", "fallback-and-absent-fails-fast", "fallback-and-present-continues"],
+    )
+    # pylint: disable=protected-access
+    async def test_fail_fast_if_legacy_absent(
+        self,
+        test_extractor:extract_module.AdExtractor,
+        probe_result:str | None,
+        *,
+        has_island_fallback:bool,
+        expect_probe:bool,
+        expect_timeout:bool,
+    ) -> None:
+        web_probe_mock = AsyncMock(return_value = MagicMock() if probe_result else None)
+        with patch.object(test_extractor, "web_probe", web_probe_mock):
+            if expect_timeout:
+                with pytest.raises(TimeoutError):
+                    await test_extractor._fail_fast_if_legacy_absent(
+                        has_island_fallback = has_island_fallback, selector_type = By.ID, selector_value = "viewad-price",
+                    )
+            else:
+                await test_extractor._fail_fast_if_legacy_absent(
+                    has_island_fallback = has_island_fallback, selector_type = By.ID, selector_value = "viewad-price",
+                )
+
+        assert web_probe_mock.await_count == (1 if expect_probe else 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "island_props",
+        [
+            {"shippingHeader": [0, "Nur Abholung"]},
+            {"price": [0, {"amount": [0, None], "type": [0, "FIXED"]}]},
+        ],
+        ids = ["no-island-price", "unusable-island-price"],
+    )
+    # pylint: disable=protected-access
+    async def test_redesigned_price_keeps_full_lookup_without_usable_island_price(
+        self, test_extractor:extract_module.AdExtractor, island_props:dict[str, Any]
+    ) -> None:
+        """Island data without a usable price must not skip the regular, retrying #viewad-price lookup."""
+        web_probe_mock = AsyncMock(return_value = None)
+        with (
+            patch.object(test_extractor, "web_probe", web_probe_mock),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = "25 €"),
+        ):
+            price, price_type = await test_extractor._extract_pricing_info_from_ad_page(island_props = island_props)
+
+        assert (price, price_type) == (25, "FIXED")
+        web_probe_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_redesigned_shipping_skips_full_legacy_lookup(self, test_extractor:extract_module.AdExtractor) -> None:
+        """A missing legacy shipping element on a redesigned page goes straight to the island data."""
+        island_props:dict[str, Any] = {"shippingHeader": [0, "Nur Abholung"]}
+        web_text_mock = AsyncMock(side_effect = AssertionError("full legacy lookup must not run"))
+        with (
+            patch.object(test_extractor, "web_probe", new_callable = AsyncMock, return_value = None),
+            patch.object(test_extractor, "web_text", web_text_mock),
+        ):
+            shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page(island_props = island_props)
+
+        assert (shipping_type, costs, options) == ("PICKUP", None, None)
+        web_text_mock.assert_not_awaited()
+
 
 class TestAdExtractorShipping:
     """Tests for shipping related functionality."""
@@ -276,7 +464,8 @@ class TestAdExtractorShipping:
         """DOM shipping text takes precedence over potentially conflicting island props."""
         with (
             patch.object(test_extractor, "page", MagicMock()),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = shipping_text),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = shipping_text),
+            patch.object(test_extractor, "web_probe", new_callable = AsyncMock, return_value = MagicMock()),
             patch.object(test_extractor, "web_request", new_callable = AsyncMock) as mock_web_request,
         ):
             if expected_cost:
@@ -303,19 +492,18 @@ class TestAdExtractorShipping:
         """Shipping falls back to island props when the legacy DOM element is absent or empty."""
         island_props:dict[str, Any] = {"shippingHeader": [0, "+ Versand ab 2,99 €"]}
         shipping_response:dict[str, Any] = {
-            "content": json.dumps(
-                {
-                    "data": {
-                        "shippingOptionsResponse": {
-                            "options": [{"id": "DHL_001", "priceInEuroCent": 299, "packageSize": "SMALL"}]
-                        }
-                    }
-                }
-            )
+            "content": json.dumps({"data": {"shippingOptionsResponse": {"options": [{"id": "DHL_001", "priceInEuroCent": 299, "packageSize": "SMALL"}]}}})
         }
         with (
             patch.object(test_extractor, "page", MagicMock()),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = dom_text),
+            patch.object(
+                test_extractor,
+                "web_text",
+                new_callable = AsyncMock,
+                side_effect = TimeoutError if dom_text is None else None,
+                return_value = dom_text,
+            ),
+            patch.object(test_extractor, "web_probe", new_callable = AsyncMock, return_value = None if dom_text is None else MagicMock()),
             patch.object(test_extractor, "web_request", new_callable = AsyncMock, return_value = shipping_response),
         ):
             shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page(island_props = island_props)
@@ -340,7 +528,8 @@ class TestAdExtractorShipping:
         island_props:dict[str, Any] = {"shippingHeader": [0, header_text]}
         with (
             patch.object(test_extractor, "page", MagicMock()),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = None),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, side_effect = TimeoutError),
+            patch.object(test_extractor, "web_probe", new_callable = AsyncMock, return_value = None),
             patch.object(test_extractor, "web_request", new_callable = AsyncMock) as mock_web_request,
         ):
             shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page(island_props = island_props)
@@ -352,17 +541,13 @@ class TestAdExtractorShipping:
 
     @pytest.mark.asyncio
     # pylint: disable=protected-access
-    async def test_extract_shipping_info_island_props_without_shipping_header(
-        self, test_extractor:extract_module.AdExtractor
-    ) -> None:
+    async def test_extract_shipping_info_island_props_without_shipping_header(self, test_extractor:extract_module.AdExtractor) -> None:
         """Missing shippingHeader island prop keeps the legacy NOT_APPLICABLE behaviour."""
         with (
             patch.object(test_extractor, "page", MagicMock()),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = None),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, side_effect = TimeoutError),
         ):
-            shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page(
-                island_props = {"formattedCreationDate": [0, "Heute"]}
-            )
+            shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page(island_props = {"formattedCreationDate": [0, "Heute"]})
 
             assert shipping_type == "NOT_APPLICABLE"
             assert costs is None
@@ -376,19 +561,12 @@ class TestAdExtractorShipping:
         assert island_props["shippingHeader"] == [0, "+ Versand ab 0,99 €"]
 
         shipping_response:dict[str, Any] = {
-            "content": json.dumps(
-                {
-                    "data": {
-                        "shippingOptionsResponse": {
-                            "options": [{"id": "DHL_001", "priceInEuroCent": 99, "packageSize": "SMALL"}]
-                        }
-                    }
-                }
-            )
+            "content": json.dumps({"data": {"shippingOptionsResponse": {"options": [{"id": "DHL_001", "priceInEuroCent": 99, "packageSize": "SMALL"}]}}})
         }
         with (
             patch.object(test_extractor, "page", MagicMock()),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = None),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, side_effect = TimeoutError),
+            patch.object(test_extractor, "web_probe", new_callable = AsyncMock, return_value = None),
             patch.object(test_extractor, "web_request", new_callable = AsyncMock, return_value = shipping_response),
         ):
             shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page(island_props = island_props)
@@ -406,7 +584,8 @@ class TestAdExtractorShipping:
 
         with (
             patch.object(test_extractor, "page", MagicMock()),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = None),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, side_effect = TimeoutError),
+            patch.object(test_extractor, "web_probe", new_callable = AsyncMock, return_value = None),
             patch.object(test_extractor, "web_request", new_callable = AsyncMock) as mock_web_request,
         ):
             shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page(island_props = island_props)
@@ -441,7 +620,7 @@ class TestAdExtractorShipping:
 
         with (
             patch.object(test_extractor, "page", MagicMock()),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = "+ Versand ab 4,89 €"),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = "+ Versand ab 4,89 €"),
             patch.object(test_extractor, "web_request", new_callable = AsyncMock, return_value = shipping_response),
         ):
             shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page()
@@ -476,7 +655,7 @@ class TestAdExtractorShipping:
 
         with (
             patch.object(test_extractor, "page", MagicMock()),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = "+ Versand ab 4,89 €"),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = "+ Versand ab 4,89 €"),
             patch.object(test_extractor, "web_request", new_callable = AsyncMock, return_value = shipping_response),
         ):
             shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page()
@@ -510,7 +689,7 @@ class TestAdExtractorShipping:
 
         with (
             patch.object(test_extractor, "page", MagicMock()),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = "+ Versand ab 4,89 €"),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = "+ Versand ab 4,89 €"),
             patch.object(test_extractor, "web_request", new_callable = AsyncMock, return_value = shipping_response),
         ):
             shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page()
@@ -546,7 +725,7 @@ class TestAdExtractorShipping:
 
         with (
             patch.object(test_extractor, "page", MagicMock()),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = "+ Versand ab 4,89 €"),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = "+ Versand ab 4,89 €"),
             patch.object(test_extractor, "web_request", new_callable = AsyncMock, return_value = shipping_response),
         ):
             shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page()
@@ -576,7 +755,7 @@ class TestAdExtractorShipping:
 
         with (
             patch.object(test_extractor, "page", MagicMock()),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = "+ Versand ab 7,00 €"),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = "+ Versand ab 7,00 €"),
             patch.object(test_extractor, "web_request", new_callable = AsyncMock, return_value = shipping_response),
         ):
             shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page()
@@ -587,35 +766,11 @@ class TestAdExtractorShipping:
 
     @pytest.mark.asyncio
     # pylint: disable=protected-access
-    async def test_optional_text_returns_none_without_retrying_when_element_is_absent(self, test_extractor:extract_module.AdExtractor) -> None:
-        """A missing optional element resolves after one probe instead of the web_find retry chain."""
-        with (
-            patch.object(test_extractor, "web_probe", new_callable = AsyncMock, return_value = None) as web_probe,
-            patch.object(test_extractor, "web_find", new_callable = AsyncMock) as web_find,
-        ):
-            assert await test_extractor._optional_text(By.CLASS_NAME, "boxedarticle--details--shipping") is None
-
-        web_probe.assert_awaited_once_with(By.CLASS_NAME, "boxedarticle--details--shipping")
-        web_find.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_optional_text_returns_visible_text_when_element_is_present(self, test_extractor:extract_module.AdExtractor) -> None:
-        """A present optional element yields its visible text."""
-        element = MagicMock()
-        with (
-            patch.object(test_extractor, "web_probe", new_callable = AsyncMock, return_value = element),
-            patch.object(test_extractor, "extract_visible_text", new_callable = AsyncMock, return_value = "Nur Abholung") as visible_text,
-        ):
-            assert await test_extractor._optional_text(By.CLASS_NAME, "boxedarticle--details--shipping") == "Nur Abholung"
-
-        visible_text.assert_awaited_once_with(element)
-
-    @pytest.mark.asyncio
     async def test_extract_shipping_info_timeout(self, test_extractor:extract_module.AdExtractor) -> None:
-        """Test shipping info extraction when the shipping element is missing."""
+        """Test shipping info extraction when shipping element is missing (TimeoutError)."""
         with (
             patch.object(test_extractor, "page", MagicMock()),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = None),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, side_effect = TimeoutError),
         ):
             shipping_type, costs, options = await test_extractor._extract_shipping_info_from_ad_page()
 
@@ -1087,10 +1242,10 @@ class TestAdExtractorContent:
                     side_effect = [
                         "Test Title",  # Title extraction
                         web_description_with_affixes,  # Description with affixes (as it appears on web)
+                        "03.02.2025",  # Creation date
                     ]
                 ),
                 web_probe = AsyncMock(return_value = None),
-                _optional_text = AsyncMock(return_value = "03.02.2025"),
                 web_execute = AsyncMock(return_value = {"universalAnalyticsOpts": {"dimensions": {"l3_category_id": "", "ad_attributes": ""}}}),
                 _extract_category_from_ad_page = AsyncMock(return_value = "160"),
                 _extract_special_attributes_from_ad_page = AsyncMock(return_value = {}),
@@ -1156,10 +1311,10 @@ class TestAdExtractorContent:
                 side_effect = [
                     "Test Title",  # Title extraction
                     raw_description,  # Description without affixes
+                    "03.02.2025",  # Creation date
                 ]
             ),
             web_probe = AsyncMock(return_value = None),
-            _optional_text = AsyncMock(return_value = "03.02.2025"),
             web_execute = AsyncMock(return_value = {"universalAnalyticsOpts": {"dimensions": {"l3_category_id": "", "ad_attributes": ""}}}),
             _extract_category_from_ad_page = AsyncMock(return_value = "160"),
             _extract_special_attributes_from_ad_page = AsyncMock(return_value = {}),
@@ -1171,6 +1326,66 @@ class TestAdExtractorContent:
         ):
             ad_cfg, _staging_dir, _final_dir, _ad_file_stem = await test_extractor._extract_ad_page_info_with_directory_handling(base_dir, 12345)
             assert ad_cfg.description == raw_description
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("options", "eligible", "expected", "expected_options", "warned"), [
+        (None, True, False, [], True),
+        ([], True, False, [], True),
+        (["DHL_2"], True, True, ["DHL_2"], False),
+        (None, False, False, None, False),
+    ])
+    async def test_extract_direct_purchase_with_unresolved_shipping(
+        self, test_extractor:extract_module.AdExtractor, tmp_path:Path, caplog:pytest.LogCaptureFixture, *,
+        options:list[str] | None, eligible:bool, expected:bool, expected_options:list[str] | None, warned:bool,
+    ) -> None:
+        """Unresolved shipping must not discard the ad, invent a carrier, or let ad defaults re-enable direct purchase."""
+        test_extractor.config = test_extractor.config.with_values({"ad_defaults": {"sell_directly": True}})
+        test_extractor.page = MagicMock(url = "https://www.kleinanzeigen.de/s-anzeige/test/12345")
+        with patch.multiple(
+            test_extractor,
+            web_text = AsyncMock(side_effect = ["Test Title", "Original Description", "03.02.2025"]),
+            web_probe = AsyncMock(return_value = None),
+            web_execute = AsyncMock(return_value = {"universalAnalyticsOpts": {"dimensions": {"l3_category_id": "", "ad_attributes": ""}}}),
+            _extract_category_from_ad_page = AsyncMock(return_value = "160"),
+            _extract_special_attributes_from_ad_page = AsyncMock(return_value = {}),
+            _extract_pricing_info_from_ad_page = AsyncMock(return_value = (10, "FIXED")),
+            _extract_shipping_info_from_ad_page = AsyncMock(return_value = ("SHIPPING", 4.99, options)),
+            _extract_sell_directly_from_ad_page = AsyncMock(return_value = eligible),
+            _download_images_from_ad_page = AsyncMock(return_value = []),
+            _extract_contact_from_ad_page = AsyncMock(return_value = ContactPartial()),
+        ), caplog.at_level("WARNING"):
+            ad_cfg, *_ = await test_extractor._extract_ad_page_info_with_directory_handling(tmp_path, 12345)
+        assert ad_cfg.sell_directly is expected
+        assert ad_cfg.shipping_costs == 4.99
+        assert ad_cfg.content_hash
+        assert ad_cfg.shipping_options == expected_options
+        assert ("no predefined shipping option" in caplog.text) is warned
+        assert ad_cfg.to_ad(test_extractor.config.ad_defaults).sell_directly is expected
+
+    @pytest.mark.asyncio
+    async def test_extract_passes_ad_id_to_shipping_extraction(self, test_extractor:extract_module.AdExtractor, tmp_path:Path) -> None:
+        """The ad id reaches the shipping extraction, which reads the edit form for own ads."""
+        test_extractor.page = MagicMock(url = "https://www.kleinanzeigen.de/s-anzeige/test/12345")
+        shipping = AsyncMock(return_value = ("SHIPPING", None, ["Hermes_Päckchen", "Hermes_S", "DHL_2"]))
+        with patch.multiple(
+            test_extractor,
+            web_text = AsyncMock(side_effect = ["Test Title", "Original Description", "03.02.2025"]),
+            web_probe = AsyncMock(return_value = None),
+            web_execute = AsyncMock(return_value = {"universalAnalyticsOpts": {"dimensions": {"l3_category_id": "", "ad_attributes": ""}}}),
+            _extract_category_from_ad_page = AsyncMock(return_value = "160"),
+            _extract_special_attributes_from_ad_page = AsyncMock(return_value = {}),
+            _extract_pricing_info_from_ad_page = AsyncMock(return_value = (10, "FIXED")),
+            _extract_shipping_info_from_ad_page = shipping,
+            _extract_sell_directly_from_ad_page = AsyncMock(return_value = True),
+            _download_images_from_ad_page = AsyncMock(return_value = []),
+            _extract_contact_from_ad_page = AsyncMock(return_value = ContactPartial()),
+        ):
+            ad_cfg, *_ = await test_extractor._extract_ad_page_info_with_directory_handling(tmp_path, 12345)
+        assert shipping.await_args is not None
+        assert shipping.await_args.kwargs["ad_id"] == 12345
+        assert ad_cfg.shipping_options == ["Hermes_Päckchen", "Hermes_S", "DHL_2"]
+        assert ad_cfg.shipping_costs is None
+        assert ad_cfg.sell_directly is True
 
     @pytest.mark.asyncio
     async def test_extract_ad_page_info_uses_css_selector_for_creation_date(
@@ -1200,12 +1415,11 @@ class TestAdExtractorContent:
                 _extract_contact_from_ad_page = AsyncMock(return_value = ContactPartial()),
             ),
             patch.object(test_extractor, "web_probe", new_callable = AsyncMock, return_value = None),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = "03.02.2025") as mock_optional_text,
         ):
-            mock_web_text.side_effect = ["Test Title", "Description text"]
+            mock_web_text.side_effect = ["Test Title", "Description text", "03.02.2025"]
             ad_cfg, _staging_dir, _final_dir, _ad_file_stem = await test_extractor._extract_ad_page_info_with_directory_handling(base_dir, 12345)
 
-        mock_optional_text.assert_awaited_once_with(By.CSS_SELECTOR, extract_module.DOWNLOAD_CREATION_DATE_SELECTOR)
+        mock_web_text.assert_any_await(By.CSS_SELECTOR, extract_module.DOWNLOAD_CREATION_DATE_SELECTOR)
         assert ad_cfg.created_on is not None
         assert ad_cfg.created_on.isoformat().startswith("2025-02-03")
 
@@ -1223,10 +1437,15 @@ class TestAdExtractorContent:
         with (
             patch.object(test_extractor, "_extract_island_props", new_callable = AsyncMock, return_value = island_props),
             patch.object(test_extractor, "web_execute", new_callable = AsyncMock, return_value = None),
-            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = "Description text"),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, side_effect = [None, None]),
+            patch.object(
+                test_extractor,
+                "web_text",
+                new_callable = AsyncMock,
+                side_effect = ["Description text", TimeoutError(), TimeoutError()],
+            ),
             patch.multiple(
                 test_extractor,
+                _fetch_anonymous_ad_dimensions = AsyncMock(return_value = None),
                 _extract_category_from_ad_page = AsyncMock(return_value = "160"),
                 _extract_special_attributes_from_ad_page = AsyncMock(return_value = {}),
                 _extract_pricing_info_from_ad_page = AsyncMock(return_value = (None, "NOT_APPLICABLE")),
@@ -1255,10 +1474,15 @@ class TestAdExtractorContent:
         with (
             patch.object(test_extractor, "_extract_island_props", new_callable = AsyncMock, return_value = island_props),
             patch.object(test_extractor, "web_execute", new_callable = AsyncMock, return_value = None),
-            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = "Description text"),
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, side_effect = [None, "Anzeige online"]),
+            patch.object(
+                test_extractor,
+                "web_text",
+                new_callable = AsyncMock,
+                side_effect = ["Description text", TimeoutError(), "Anzeige online"],
+            ),
             patch.multiple(
                 test_extractor,
+                _fetch_anonymous_ad_dimensions = AsyncMock(return_value = None),
                 _extract_category_from_ad_page = AsyncMock(return_value = "160"),
                 _extract_special_attributes_from_ad_page = AsyncMock(return_value = {}),
                 _extract_pricing_info_from_ad_page = AsyncMock(return_value = (None, "NOT_APPLICABLE")),
@@ -1382,9 +1606,8 @@ class TestAdExtractorContent:
                 _extract_contact_from_ad_page = AsyncMock(return_value = ContactPartial()),
             ),
             patch.object(test_extractor, "_extract_title_from_ad_page", new_callable = AsyncMock) as mock_extract_title,
-            patch.object(test_extractor, "_optional_text", new_callable = AsyncMock, return_value = "03.02.2025"),
         ):
-            mock_web_text.side_effect = ["Description text"]
+            mock_web_text.side_effect = ["Description text", "03.02.2025"]
             ad_cfg, _staging_dir, final_dir, ad_file_stem = await test_extractor._extract_ad_page_info_with_directory_handling(base_dir, 12345)
 
         assert len(encoded_title) > 65
@@ -1618,7 +1841,7 @@ class TestAdExtractorCategory:
     # pylint: disable=protected-access
     async def test_extract_special_attributes_empty(self, extractor:extract_module.AdExtractor) -> None:
         """Test extraction of special attributes when empty."""
-        belen_conf:dict[str, Any] = {"universalAnalyticsOpts": {"dimensions": {"ad_attributes": ""}}}
+        belen_conf:dict[str, Any] = {"ad_attributes": ""}
         with patch.object(extractor, "_extract_special_attributes_from_dom", new_callable = AsyncMock, return_value = {}):
             result = await extractor._extract_special_attributes_from_ad_page(belen_conf)
             assert result == {}
@@ -1628,11 +1851,7 @@ class TestAdExtractorCategory:
     async def test_extract_special_attributes_not_empty(self, extractor:extract_module.AdExtractor) -> None:
         """Test extraction of special attributes when not empty."""
 
-        special_atts = {
-            "universalAnalyticsOpts": {
-                "dimensions": {"ad_attributes": "versand_s:t|color_s:creme|groesse_s:68|condition_s:alright|type_s:accessoires|art_s:maedchen"}
-            }
-        }
+        special_atts = {"ad_attributes": "versand_s:t|color_s:creme|groesse_s:68|condition_s:alright|type_s:accessoires|art_s:maedchen"}
         result = await extractor._extract_special_attributes_from_ad_page(special_atts)
         assert len(result) == 5
         assert "versand_s" not in result
@@ -1651,7 +1870,7 @@ class TestAdExtractorCategory:
     # pylint: disable=protected-access
     async def test_extract_special_attributes_dom_fallback_when_missing(self, extractor:extract_module.AdExtractor) -> None:
         """When ad_attributes is missing, special attributes should be extracted via DOM fallback."""
-        belen_conf:dict[str, Any] = {"universalAnalyticsOpts": {"dimensions": {}}}
+        belen_conf:dict[str, Any] = {}
         with patch.object(
             extractor,
             "_extract_special_attributes_from_dom",
@@ -1661,6 +1880,68 @@ class TestAdExtractorCategory:
             result = await extractor._extract_special_attributes_from_ad_page(belen_conf)
 
         assert result == {"condition_s": "new"}
+
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_extract_special_attributes_falls_back_to_island_data(self, extractor:extract_module.AdExtractor) -> None:
+        """Neither the page nor the anonymous fallback delivered dimensions and there is no details section."""
+        dimensions:dict[str, Any] = {}
+        island_props:dict[str, Any] = {
+            "localizedAttributes": [1, [
+                [0, {"localizedValue": [0, "Zubehör"], "localizedName": [0, "Art"]}],
+                [0, {"localizedValue": [0, "Andere Fahrräder"], "localizedName": [0, "Typ"]}],
+                [0, {"localizedValue": [0, "In Ordnung"], "localizedName": [0, "Zustand"]}],
+            ]],
+        }
+        with patch.object(extractor, "_extract_special_attributes_from_dom", new_callable = AsyncMock, return_value = {}):
+            result = await extractor._extract_special_attributes_from_ad_page(dimensions, island_props = island_props)
+
+        assert result == {"art_s": "Zubehör", "condition_s": "alright"}
+
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_extract_special_attributes_prefers_dimensions_over_island_data(self, extractor:extract_module.AdExtractor) -> None:
+        """Island data is only a fallback and must not override the canonical dimension attributes."""
+        dimensions:dict[str, Any] = {"ad_attributes": "art_s:weiteres|condition_s:alright"}
+        island_props:dict[str, Any] = {
+            "localizedAttributes": [1, [[0, {"localizedValue": [0, "Zubehör"], "localizedName": [0, "Art"]}]]],
+        }
+
+        result = await extractor._extract_special_attributes_from_ad_page(dimensions, island_props = island_props)
+
+        assert result == {"art_s": "weiteres", "condition_s": "alright"}
+
+    # pylint: disable=protected-access
+    def test_extract_special_attributes_from_island_skips_unusable_entries(self, extractor:extract_module.AdExtractor) -> None:
+        """Malformed entries, unknown labels and unknown condition texts are skipped without dropping usable attributes."""
+        island_props:dict[str, Any] = {
+            "localizedAttributes": [1, [
+                [0, "not-a-dict"],
+                [0, {"localizedValue": [0, None], "localizedName": [0, "Art"]}],
+                [0, {"localizedValue": [0, "Unbekannt"], "localizedName": [0, "Zustand"]}],
+                [0, {"localizedValue": [0, "Andere Fahrräder"], "localizedName": [0, "Typ"]}],
+                [0, {"localizedValue": [0, "Zubehör"], "localizedName": [0, "Art"]}],
+            ]],
+        }
+
+        assert extractor._extract_special_attributes_from_island(island_props) == {"art_s": "Zubehör"}
+
+    @pytest.mark.parametrize(
+        "island_props",
+        [
+            None,
+            {"localizedAttributes": [1, []]},
+            {"localizedAttributes": [1, [[0, {"localizedValue": [0, "Andere Fahrräder"], "localizedName": [0, "Typ"]}]]]},
+        ],
+    )
+    # pylint: disable=protected-access
+    def test_extract_special_attributes_from_island_returns_empty_without_recognized_attributes(
+        self,
+        extractor:extract_module.AdExtractor,
+        island_props:dict[str, Any] | None,
+    ) -> None:
+        """No island data, an empty attribute list or only unknown labels yield no special attributes."""
+        assert extractor._extract_special_attributes_from_island(island_props) == {}
 
     @pytest.mark.asyncio
     # pylint: disable=protected-access
@@ -1681,13 +1962,35 @@ class TestAdExtractorCategory:
 
         with (
             patch.object(extractor, "web_find_all", new_callable = AsyncMock, return_value = [detail_item]),
-            patch.object(extractor, "web_probe", new_callable = AsyncMock, return_value = MagicMock()),
             patch.object(extractor, "web_text", new_callable = AsyncMock, side_effect = text_side_effect),
             patch.object(extractor, "extract_visible_text", new_callable = AsyncMock, side_effect = visible_text_side_effect),
         ):
             result = await extractor._extract_special_attributes_from_dom()
 
         assert result == {"condition_s": "new"}
+
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_extract_special_attributes_from_dom_keeps_art_display_casing(self, extractor:extract_module.AdExtractor) -> None:
+        """Non-condition values keep their display casing, since publishing matches option labels case-sensitively."""
+        art_item = MagicMock()
+        condition_item = MagicMock()
+        values = {id(art_item): ("Art Zubehör", "Zubehör"), id(condition_item): ("Zustand In Ordnung", "In Ordnung")}
+
+        async def text_side_effect(by:Any, selector:str, *, parent:Any = None, **__:Any) -> str:
+            return values[id(parent)][1]
+
+        async def visible_text_side_effect(element:Any) -> str:
+            return values[id(element)][0]
+
+        with (
+            patch.object(extractor, "web_find_all", new_callable = AsyncMock, return_value = [art_item, condition_item]),
+            patch.object(extractor, "web_text", new_callable = AsyncMock, side_effect = text_side_effect),
+            patch.object(extractor, "extract_visible_text", new_callable = AsyncMock, side_effect = visible_text_side_effect),
+        ):
+            result = await extractor._extract_special_attributes_from_dom()
+
+        assert result == {"art_s": "Zubehör", "condition_s": "alright"}
 
     @pytest.mark.asyncio
     # pylint: disable=protected-access
@@ -1715,7 +2018,6 @@ class TestAdExtractorCategory:
                 new_callable = AsyncMock,
                 return_value = [malformed_item, good_item],
             ),
-            patch.object(extractor, "web_probe", new_callable = AsyncMock, return_value = MagicMock()),
             patch.object(extractor, "web_text", new_callable = AsyncMock, side_effect = text_side_effect),
             patch.object(extractor, "extract_visible_text", new_callable = AsyncMock, side_effect = visible_text_side_effect),
         ):
@@ -1726,15 +2028,16 @@ class TestAdExtractorCategory:
     @pytest.mark.asyncio
     # pylint: disable=protected-access
     async def test_extract_special_attributes_from_dom_returns_empty_when_no_details_section(self, extractor:extract_module.AdExtractor) -> None:
-        """DOM fallback should return empty dict without waiting out retries when the details section is absent."""
-        with (
-            patch.object(extractor, "web_probe", new_callable = AsyncMock, return_value = None),
-            patch.object(extractor, "web_find_all", new_callable = AsyncMock) as web_find_all,
+        """DOM fallback should return empty dict when the details section is not found."""
+        with patch.object(
+            extractor,
+            "web_find_all",
+            new_callable = AsyncMock,
+            side_effect = TimeoutError,
         ):
             result = await extractor._extract_special_attributes_from_dom()
 
         assert result == {}
-        web_find_all.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_extract_special_attributes_falls_back_when_belen_conf_is_missing(self, extractor:extract_module.AdExtractor) -> None:
@@ -1762,7 +2065,6 @@ class TestAdExtractorCategory:
 
         with (
             patch.object(extractor, "web_find_all", new_callable = AsyncMock, return_value = [detail_item]),
-            patch.object(extractor, "web_probe", new_callable = AsyncMock, return_value = MagicMock()),
             patch.object(extractor, "web_text", new_callable = AsyncMock, side_effect = text_side_effect),
             patch.object(extractor, "extract_visible_text", new_callable = AsyncMock, side_effect = visible_text_side_effect),
         ):
@@ -1788,7 +2090,6 @@ class TestAdExtractorCategory:
 
         with (
             patch.object(extractor, "web_find_all", new_callable = AsyncMock, return_value = [detail_item]),
-            patch.object(extractor, "web_probe", new_callable = AsyncMock, return_value = MagicMock()),
             patch.object(extractor, "web_text", new_callable = AsyncMock, side_effect = text_side_effect),
             patch.object(extractor, "extract_visible_text", new_callable = AsyncMock, side_effect = visible_text_side_effect),
         ):
@@ -1879,6 +2180,53 @@ class TestAdExtractorContact:
             contact = await extractor._extract_contact_from_ad_page()
 
         assert contact.name == "DanielP"
+
+    @pytest.mark.asyncio
+    async def test_extract_contact_prefers_island_name_over_avatar_link(self, extractor:extract_module.AdExtractor) -> None:
+        """The first seller link of the redesigned layout is the avatar and only contains the initials."""
+        contact_element = MagicMock()
+        avatar_link = MagicMock()
+        island_props = {"userDetails": [0, {"contactName": [0, "Jane Doe"], "initials": [0, "J"]}]}
+
+        async def probe_side_effect(by:By, value:str, **_kwargs:Any) -> Any:
+            if by == By.ID and value == "viewad-contact":
+                return contact_element
+            if by == By.CSS_SELECTOR and value == "a[href*='/s-bestandsliste.html']":
+                return avatar_link
+            return None
+
+        with (
+            patch.object(extractor, "web_text", new_callable = AsyncMock, return_value = "12345 Berlin - Mitte"),
+            patch.object(extractor, "web_probe", new_callable = AsyncMock, side_effect = probe_side_effect),
+            patch.object(extractor, "extract_visible_text", new_callable = AsyncMock, return_value = "J") as mock_visible_text,
+        ):
+            contact = await extractor._extract_contact_from_ad_page(island_props = island_props)
+
+        assert contact.name == "Jane Doe"
+        mock_visible_text.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_extract_contact_warns_when_island_has_no_seller_name_and_no_link(
+        self,
+        extractor:extract_module.AdExtractor,
+        caplog:pytest.LogCaptureFixture,
+    ) -> None:
+        """Keep the seller name empty and warn when neither the seller link nor the island data provide a name."""
+        contact_element = MagicMock()
+        island_props = {"userDetails": [0, {"initials": [0, "J"]}]}
+
+        async def probe_side_effect(by:By, value:str, **_kwargs:Any) -> Any:
+            return contact_element if by == By.ID and value == "viewad-contact" else None
+
+        with (
+            patch.object(extractor, "web_text", new_callable = AsyncMock, return_value = "12345 Berlin - Mitte"),
+            patch.object(extractor, "web_probe", new_callable = AsyncMock, side_effect = probe_side_effect),
+            caplog.at_level("WARNING"),
+        ):
+            contact = await extractor._extract_contact_from_ad_page(island_props = island_props)
+
+        assert not contact.name
+        assert any("Could not extract seller name from contact area or Astro component data" in message for message in caplog.messages)
 
     @pytest.mark.asyncio
     async def test_extract_contact_uses_span_when_legacy_name_has_no_link(self, extractor:extract_module.AdExtractor) -> None:
@@ -2082,11 +2430,10 @@ class TestAdExtractorDownload:
         """Test image download when no images are found."""
         with (
             patch.object(extractor, "web_probe", new_callable = AsyncMock, return_value = None),
-            patch.object(extractor, "web_find_all", new_callable = AsyncMock, return_value = []) as web_find_all,
+            patch.object(extractor, "web_find_all", new_callable = AsyncMock, return_value = []),
         ):
             image_paths = await extractor._download_images_from_ad_page("/some/dir", "ad_12345")
             assert len(image_paths) == 0
-            web_find_all.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_download_images_uses_island_urls_after_missing_dom_gallery(self, extractor:extract_module.AdExtractor) -> None:
@@ -2207,10 +2554,10 @@ class TestAdExtractorDownload:
                 side_effect = [
                     "Test Title",  # Title extraction
                     "Description text",  # Description
+                    "03.02.2025",  # Creation date
                 ],
             ),
             patch.object(extractor, "web_probe", new_callable = AsyncMock, return_value = None),
-            patch.object(extractor, "_optional_text", new_callable = AsyncMock, return_value = "03.02.2025"),
             patch.object(
                 extractor,
                 "web_execute",
@@ -2271,10 +2618,10 @@ class TestAdExtractorDownload:
                 side_effect = [
                     "Test Title",  # Title extraction
                     "Description text",  # Description
+                    "03.02.2025",  # Creation date
                 ],
             ),
             patch.object(extractor, "web_probe", new_callable = AsyncMock, return_value = None),
-            patch.object(extractor, "_optional_text", new_callable = AsyncMock, return_value = "03.02.2025"),
             patch.object(
                 extractor,
                 "web_execute",
@@ -2338,10 +2685,10 @@ class TestAdExtractorDownload:
                 side_effect = [
                     "Test Title",  # Title extraction
                     "Description text",  # Description
+                    "03.02.2025",  # Creation date
                 ],
             ),
             patch.object(extractor, "web_probe", new_callable = AsyncMock, return_value = None),
-            patch.object(extractor, "_optional_text", new_callable = AsyncMock, return_value = "03.02.2025"),
             patch.object(
                 extractor,
                 "web_execute",
@@ -2402,10 +2749,10 @@ class TestAdExtractorDownload:
                 side_effect = [
                     title_with_umlauts,  # Title extraction
                     "Description text",  # Description
+                    "03.02.2025",  # Creation date
                 ],
             ),
             patch.object(extractor, "web_probe", new_callable = AsyncMock, return_value = None),
-            patch.object(extractor, "_optional_text", new_callable = AsyncMock, return_value = "03.02.2025"),
             patch.object(
                 extractor,
                 "web_execute",
@@ -2523,7 +2870,10 @@ class TestAdExtractorDownload:
     @pytest.mark.parametrize("error_type", [OSError, TimeoutError])
     @pytest.mark.asyncio
     async def test_download_ad_preserves_final_dir_when_yaml_write_fails(
-        self, extractor:extract_module.AdExtractor, tmp_path:Path, error_type:type[OSError],
+        self,
+        extractor:extract_module.AdExtractor,
+        tmp_path:Path,
+        error_type:type[OSError],
     ) -> None:
         download_base = tmp_path / "downloaded-ads"
         final_dir = download_base / "ad_12345_Test Advertisement Title"
@@ -3349,8 +3699,8 @@ class TestAdExtractorDownload:
     @pytest.mark.parametrize(
         "rendered_stem",
         [
-            "ad_12345",            # matches saved filename — direct lookup
-            "ad_12345_newtitle",   # mismatched — triggers glob fallback
+            "ad_12345",  # matches saved filename — direct lookup
+            "ad_12345_newtitle",  # mismatched — triggers glob fallback
         ],
     )
     @pytest.mark.parametrize(
@@ -3368,8 +3718,7 @@ class TestAdExtractorDownload:
     @pytest.mark.unit
     @pytest.mark.asyncio
     async def test_download_ad_preserves_local_settings_when_enabled(
-        self, extractor:extract_module.AdExtractor, tmp_path:Path, rendered_stem:str,
-        apr_fields:dict[str, Any], caplog:pytest.LogCaptureFixture
+        self, extractor:extract_module.AdExtractor, tmp_path:Path, rendered_stem:str, apr_fields:dict[str, Any], caplog:pytest.LogCaptureFixture
     ) -> None:
         """Re-downloading an existing ad with preserve_local_settings=True keeps local counters and overrides."""
         download_base = tmp_path / "downloaded-ads"
@@ -3392,6 +3741,8 @@ class TestAdExtractorDownload:
             "price_reduction_count": 3,
             **apr_fields,
             "republication_interval": 14,
+            "online_state": "paused",
+            "expires_on": "2026-12-24",
         }
         await asyncio.to_thread(dicts.save_dict, str(existing_yaml), existing_data)
 
@@ -3421,6 +3772,8 @@ class TestAdExtractorDownload:
             for field, value in apr_fields["auto_price_reduction"].items():
                 assert saved_data["auto_price_reduction"][field] == value
         assert saved_data["republication_interval"] == 14
+        assert saved_data["online_state"] == "paused"
+        assert str(saved_data["expires_on"]) == "2026-12-24"
         assert isinstance(saved_data.get("content_hash"), str)
         assert len(saved_data["content_hash"]) == 64
         assert not any("Could not preserve" in message for message in caplog.messages)
@@ -3685,3 +4038,388 @@ class TestRenderDownloadNameWithBudgetWarnings:
         assert len(rendered) <= 15
         assert "Very Long Title Here" not in rendered
         assert "12345678901234567890" not in rendered
+
+
+class TestAdExtractorAnonymousFallback:
+    """Tests for the anonymous dimension fallback used when the ad page has no window.BelenConf."""
+
+    # pylint: disable=protected-access
+
+    def test_parse_ad_dimensions_from_anonymous_page(self) -> None:
+        """The dimensions embedded in the anonymous ad page are read from the surrounding JS literal."""
+        dimensions = _load_astro_props_fixture("anonymous_ad_dimensions_sample.json")
+        page_html = (
+            "<html><script>window.BelenConf = { jsBaseUrl: 'https://static.kleinanzeigen.de/static/js', isBrowse: 'true', "
+            'universalAnalyticsOpts: { account: "UA-24356365-9", dimensions: '
+            + json.dumps(dimensions)
+            + ", extraDimensions: {dimension73: '1'}, sendPageView: true, }, "
+            "tnsPhoneVerificationBundleUrl: 'https://www.kleinanzeigen.de/bffstatic' }</script></html>"
+        )
+
+        parsed = extract_module.AdExtractor._parse_ad_dimensions_html(page_html)
+
+        assert parsed is not None
+        assert parsed["ad_attributes"] == dimensions["ad_attributes"]
+        assert parsed["l3_category_id"] == dimensions["l3_category_id"]
+        assert parsed["ad_type"] == dimensions["ad_type"]
+
+    def test_parse_ad_dimensions_without_usable_dimensions(self) -> None:
+        """Pages without dimensions or with malformed dimensions yield None instead of raising."""
+        assert extract_module.AdExtractor._parse_ad_dimensions_html("<html><body>Nothing to see here</body></html>") is None
+        assert extract_module.AdExtractor._parse_ad_dimensions_html('{"ad_attributes":}') is None
+
+    def test_dimensions_from_belen_conf(self) -> None:
+        """BelenConf yields its dimensions; anything unexpected yields an empty dict."""
+        assert extract_module.AdExtractor._dimensions_from_belen_conf({"universalAnalyticsOpts": {"dimensions": {"ad_type": "OFFER"}}}) == {"ad_type": "OFFER"}
+        assert extract_module.AdExtractor._dimensions_from_belen_conf(None) == {}
+        assert extract_module.AdExtractor._dimensions_from_belen_conf({"universalAnalyticsOpts": "unexpected"}) == {}
+        assert extract_module.AdExtractor._dimensions_from_belen_conf({"universalAnalyticsOpts": {"dimensions": "unexpected"}}) == {}
+
+    @pytest.mark.asyncio
+    async def test_extract_ad_page_uses_anonymous_dimensions_when_belen_conf_is_missing(
+        self, test_extractor:extract_module.AdExtractor, tmp_path:Path
+    ) -> None:
+        """Without window.BelenConf the dimensions are taken from one anonymous request."""
+        base_dir = tmp_path / "downloaded-ads"
+        base_dir.mkdir()
+        page_mock = MagicMock()
+        page_mock.url = "https://www.kleinanzeigen.de/s-anzeige/test/12345"
+        test_extractor.page = page_mock
+        fallback_mock = AsyncMock(return_value = _load_astro_props_fixture("anonymous_ad_dimensions_sample.json"))
+
+        with patch.multiple(
+            test_extractor,
+            web_text = AsyncMock(side_effect = ["Test Title", "Test Description", "03.02.2025"]),
+            web_probe = AsyncMock(return_value = None),
+            web_execute = AsyncMock(return_value = None),
+            _fetch_anonymous_ad_dimensions = fallback_mock,
+            _extract_category_from_ad_page = AsyncMock(return_value = "17/23"),
+            _extract_pricing_info_from_ad_page = AsyncMock(return_value = (15.0, "FIXED")),
+            _extract_shipping_info_from_ad_page = AsyncMock(return_value = ("NOT_APPLICABLE", None, None)),
+            _extract_sell_directly_from_ad_page = AsyncMock(return_value = False),
+            _download_images_from_ad_page = AsyncMock(return_value = []),
+            _extract_contact_from_ad_page = AsyncMock(return_value = ContactPartial()),
+        ):
+            ad_cfg, _staging_dir, _final_dir, _ad_file_stem = await test_extractor._extract_ad_page_info_with_directory_handling(base_dir, 12345)
+
+        fallback_mock.assert_awaited_once_with(12345)
+        assert ad_cfg.type == "OFFER"
+        assert ad_cfg.category == "17/23/gesellschaftsspiele"
+        assert ad_cfg.special_attributes == {"art_s": "gesellschaftsspiele"}
+
+    @pytest.mark.asyncio
+    async def test_extract_ad_page_skips_anonymous_request_when_belen_conf_is_present(self, test_extractor:extract_module.AdExtractor, tmp_path:Path) -> None:
+        """The classic ad page provides the dimensions itself, so no extra request is made."""
+        base_dir = tmp_path / "downloaded-ads"
+        base_dir.mkdir()
+        page_mock = MagicMock()
+        page_mock.url = "https://www.kleinanzeigen.de/s-anzeige/test/12345"
+        test_extractor.page = page_mock
+        fallback_mock = AsyncMock(return_value = None)
+
+        with patch.multiple(
+            test_extractor,
+            web_text = AsyncMock(side_effect = ["Test Title", "Test Description", "03.02.2025"]),
+            web_probe = AsyncMock(return_value = None),
+            web_execute = AsyncMock(
+                return_value = {
+                    "universalAnalyticsOpts": {
+                        "dimensions": {"ad_type": "OFFER", "l3_category_id": "gesellschaftsspiele", "ad_attributes": "art_s:gesellschaftsspiele"}
+                    }
+                }
+            ),
+            _fetch_anonymous_ad_dimensions = fallback_mock,
+            _extract_category_from_ad_page = AsyncMock(return_value = "17/23"),
+            _extract_pricing_info_from_ad_page = AsyncMock(return_value = (15.0, "FIXED")),
+            _extract_shipping_info_from_ad_page = AsyncMock(return_value = ("NOT_APPLICABLE", None, None)),
+            _extract_sell_directly_from_ad_page = AsyncMock(return_value = False),
+            _download_images_from_ad_page = AsyncMock(return_value = []),
+            _extract_contact_from_ad_page = AsyncMock(return_value = ContactPartial()),
+        ):
+            ad_cfg, _staging_dir, _final_dir, _ad_file_stem = await test_extractor._extract_ad_page_info_with_directory_handling(base_dir, 12345)
+
+        fallback_mock.assert_not_awaited()
+        assert ad_cfg.type == "OFFER"
+        assert ad_cfg.category == "17/23/gesellschaftsspiele"
+        assert ad_cfg.special_attributes == {"art_s": "gesellschaftsspiele"}
+
+    @pytest.mark.parametrize(
+        ("anonymous_dimensions", "dom_attributes", "expected"),
+        [
+            ({"ad_attributes": "art_s:weiteres"}, {"art_s": "Spiele"}, {"art_s": "weiteres"}),
+            (None, {"art_s": "Spiele"}, {"art_s": "Spiele"}),
+            (None, {}, {"art_s": "Zubehör", "condition_s": "alright"}),
+        ],
+        ids = ["anonymous-dimensions-win", "dom-before-island", "island-last"],
+    )
+    @pytest.mark.asyncio
+    async def test_extract_ad_page_special_attributes_precedence_on_redesigned_page(
+        self,
+        test_extractor:extract_module.AdExtractor,
+        tmp_path:Path,
+        anonymous_dimensions:dict[str, Any] | None,
+        dom_attributes:dict[str, str],
+        expected:dict[str, str],
+    ) -> None:
+        """Without window.BelenConf: anonymous dimensions first, then the DOM, then the island data."""
+        base_dir = tmp_path / "downloaded-ads"
+        base_dir.mkdir()
+        page_mock = MagicMock()
+        page_mock.url = "https://www.kleinanzeigen.de/s-anzeige/test/12345"
+        test_extractor.page = page_mock
+        island_props:dict[str, Any] = {
+            "formattedCreationDate": [0, "03.02.2025"],
+            "localizedAttributes": [
+                1,
+                [
+                    [0, {"localizedValue": [0, "Zubehör"], "localizedName": [0, "Art"]}],
+                    [0, {"localizedValue": [0, "In Ordnung"], "localizedName": [0, "Zustand"]}],
+                ],
+            ],
+        }
+
+        with patch.multiple(
+            test_extractor,
+            web_text = AsyncMock(side_effect = ["Test Title", "Test Description", "03.02.2025"]),
+            web_probe = AsyncMock(return_value = None),
+            web_execute = AsyncMock(return_value = None),
+            _extract_island_props = AsyncMock(return_value = island_props),
+            _fetch_anonymous_ad_dimensions = AsyncMock(return_value = anonymous_dimensions),
+            _extract_special_attributes_from_dom = AsyncMock(return_value = dom_attributes),
+            _extract_category_from_ad_page = AsyncMock(return_value = "17/23"),
+            _extract_pricing_info_from_ad_page = AsyncMock(return_value = (15, "FIXED")),
+            _extract_shipping_info_from_ad_page = AsyncMock(return_value = ("NOT_APPLICABLE", None, None)),
+            _extract_sell_directly_from_ad_page = AsyncMock(return_value = False),
+            _download_images_from_ad_page = AsyncMock(return_value = []),
+            _extract_contact_from_ad_page = AsyncMock(return_value = ContactPartial()),
+        ):
+            ad_cfg, _staging_dir, _final_dir, _ad_file_stem = await test_extractor._extract_ad_page_info_with_directory_handling(base_dir, 12345)
+
+        assert ad_cfg.special_attributes == expected
+
+    @pytest.mark.parametrize(
+        ("ad_attributes", "expected"),
+        [
+            ("versand_s:t|condition_s:alright", {"condition_s": "alright"}),
+            ("wohnzimmer.versand_s:f|art_s:tische", {"art_s": "tische"}),
+            ("condition_s:new|seller_badges_s:none|versand_s:t", {"condition_s": "new"}),
+            ("haushalt.seller_badges_s:none|art_s:tische", {"art_s": "tische"}),
+            ("", {}),
+            ("malformed", {}),
+            ("note_s:size:large|art_s:tische", {"note_s": "size:large", "art_s": "tische"}),
+        ],
+    )
+    def test_parse_ad_attributes(self, ad_attributes:str, expected:dict[str, str]) -> None:
+        """Shipping and seller badge keys are dropped and values may themselves contain a colon."""
+        assert extract_module.AdExtractor._parse_ad_attributes(ad_attributes) == expected
+
+    def test_parse_ad_dimensions_recovers_attributes_from_truncated_object(self) -> None:
+        """A dimension value containing a curly brace breaks the object match; attributes still survive."""
+        page_html = (
+            "<script>window.BelenConf = { universalAnalyticsOpts: { dimensions: "
+            '{"click_campaign_parameters":"{utm}","ad_attributes":"art_s:tische|condition_s:alright",'
+            '"ad_type":"OFFERED"} } }</script>'
+        )
+
+        parsed = extract_module.AdExtractor._parse_ad_dimensions_html(page_html)
+
+        assert parsed == {"ad_attributes": "art_s:tische|condition_s:alright"}
+
+    def test_parse_ad_dimensions_unescapes_recovered_attributes(self) -> None:
+        """Attributes recovered straight from the markup may still carry HTML entities."""
+        parsed = extract_module.AdExtractor._parse_ad_dimensions_html('<astro-island props="ad_attributes":"art_s:b&amp;o"></astro-island>')
+
+        assert parsed == {"ad_attributes": "art_s:b&o"}
+
+    @pytest.mark.parametrize(
+        ("url", "trusted"),
+        [
+            ("https://www.kleinanzeigen.de/s-anzeige/123", True),
+            ("https://kleinanzeigen.de/s-anzeige/123", True),
+            ("http://www.kleinanzeigen.de/s-anzeige/123", False),  # plaintext
+            ("https://kleinanzeigen.de.evil.example/x", False),  # suffix lookalike
+            ("https://evil.example/x", False),
+            ("https://127.0.0.1/x", False),
+            ("https://169.254.169.254/latest/meta-data/", False),
+            ("file:///etc/passwd", False),
+            ("", False),
+        ],
+    )
+    def test_is_trusted_ad_page_url(self, test_extractor:extract_module.AdExtractor, url:str, trusted:bool) -> None:
+        """Only https on a Kleinanzeigen host may be requested."""
+        assert test_extractor._is_trusted_ad_page_url(url) is trusted
+
+    @pytest.mark.parametrize(
+        ("newurl", "followed"),
+        [
+            ("https://www.kleinanzeigen.de/s-anzeige/123", True),
+            ("https://evil.example/x", False),
+            ("http://www.kleinanzeigen.de/x", False),
+            ("https://169.254.169.254/latest/meta-data/", False),
+        ],
+    )
+    def test_redirect_handler_only_follows_trusted_targets(self, test_extractor:extract_module.AdExtractor, newurl:str, followed:bool) -> None:
+        """A redirect cannot steer the fallback request off the trusted host."""
+        handler = extract_module._TrustedHostRedirectHandler(test_extractor._is_trusted_ad_page_url)
+        request = Request("https://www.kleinanzeigen.de/s-anzeige/123")  # noqa: S310 trusted literal
+
+        result = handler.redirect_request(request, MagicMock(), 301, "Moved", {}, newurl)
+
+        assert (result is not None) is followed
+
+    @pytest.mark.parametrize(
+        ("charset", "expected"),
+        [
+            ("utf-8", "Grün"),
+            ("iso-8859-1", "GrÃ¼n"),  # body is utf-8 bytes; a declared latin-1 charset decodes them differently
+            (None, "Grün"),  # no charset declared -> utf-8
+        ],
+    )
+    def test_fetch_page_source_sync_decodes_body(self, test_extractor:extract_module.AdExtractor, charset:str | None, expected:str) -> None:
+        """The response is decoded with the declared charset, defaulting to utf-8."""
+        response = MagicMock()
+        response.headers.get_content_charset.return_value = charset
+        response.read.return_value = "Grün".encode()
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+
+        with patch("kleinanzeigen_bot.extract.urllib_request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value = response
+            result = test_extractor._fetch_page_source_sync("https://www.kleinanzeigen.de/ad", 7.5)
+
+        assert result == expected
+        assert build_opener.return_value.open.call_args.kwargs["timeout"] == 7.5
+        assert isinstance(build_opener.call_args.args[0], extract_module._TrustedHostRedirectHandler)
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            URLError("boom"),
+            OSError("timed out"),
+            ValueError("bad url"),
+            # HTTPException does not inherit from OSError; it must not escape the fallback
+            IncompleteRead(b"partial"),
+        ],
+    )
+    def test_fetch_page_source_sync_returns_none_on_error(self, test_extractor:extract_module.AdExtractor, error:Exception) -> None:
+        """Network, socket and URL errors are swallowed so the download can continue."""
+        with patch("kleinanzeigen_bot.extract.urllib_request.build_opener") as build_opener:
+            build_opener.return_value.open.side_effect = error
+            assert test_extractor._fetch_page_source_sync("https://www.kleinanzeigen.de/ad", 5.0) is None
+
+    @pytest.mark.asyncio
+    async def test_fetch_anonymous_ad_dimensions_paces_request_and_uses_configured_timeout(self, test_extractor:extract_module.AdExtractor) -> None:
+        """The single extra request is paced and uses the configured page_load timeout."""
+        dimensions = _load_astro_props_fixture("anonymous_ad_dimensions_sample.json")
+        page_html = "<script>window.BelenConf = { universalAnalyticsOpts: { dimensions: " + json.dumps(dimensions) + " } }</script>"
+
+        with (
+            patch.object(test_extractor, "web_sleep", new_callable = AsyncMock) as web_sleep,
+            patch.object(extract_module.AdExtractor, "_fetch_page_source_sync", return_value = page_html) as fetch,
+        ):
+            result = await test_extractor._fetch_anonymous_ad_dimensions(12345)
+
+        assert result is not None
+        assert result["ad_attributes"] == dimensions["ad_attributes"]
+        web_sleep.assert_awaited_once()
+        assert fetch.call_count == 1, "at most one extra request per ad"
+        fetch.assert_called_once_with("https://www.kleinanzeigen.de/s-anzeige/12345", test_extractor.timeout("page_load"))
+
+    @pytest.mark.asyncio
+    async def test_fetch_anonymous_ad_dimensions_returns_none_when_request_fails(self, test_extractor:extract_module.AdExtractor) -> None:
+        """A failed request is reported as None rather than raising."""
+        with (
+            patch.object(test_extractor, "web_sleep", new_callable = AsyncMock),
+            patch.object(extract_module.AdExtractor, "_fetch_page_source_sync", return_value = None),
+        ):
+            assert await test_extractor._fetch_anonymous_ad_dimensions(12345) is None
+
+
+class TestShippingFromEditForm:
+    """Selected shipping options are read from the edit form when the price match fails."""
+
+    _FORM = (
+        '<input type="hidden" name="shippingOptions[0].id" value="HERMES_001">'
+        '<input type="hidden" name="shippingOptions[1].id" value="HERMES_002">'
+        '<input type="hidden" name="shippingOptions[2].id" value="DHL_001">'
+    )
+
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_reads_hidden_inputs(self, test_extractor:extract_module.AdExtractor) -> None:
+        with patch.object(test_extractor, "web_request", new_callable = AsyncMock, return_value = {"content": self._FORM}) as req:
+            options = await test_extractor._extract_shipping_options_from_edit_form(123)
+        assert options == ["Hermes_Päckchen", "Hermes_S", "DHL_2"]
+        req.assert_awaited_once_with("https://www.kleinanzeigen.de/p-anzeige-bearbeiten.html?adId=123")
+
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_falls_back_to_island_prop(self, test_extractor:extract_module.AdExtractor) -> None:
+        island = "&quot;shippingOptions&quot;:[1,[[0,&quot;HERMES_001&quot;],[0,&quot;DHL_001&quot;]]],&quot;images&quot;:[1,[]]"
+        with patch.object(test_extractor, "web_request", new_callable = AsyncMock, return_value = {"content": island}):
+            assert await test_extractor._extract_shipping_options_from_edit_form(123) == ["Hermes_Päckchen", "DHL_2"]
+
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_respects_excluded_options(self, test_extractor:extract_module.AdExtractor) -> None:
+        test_extractor.config.download.excluded_shipping_options = ["DHL_2"]
+        with patch.object(test_extractor, "web_request", new_callable = AsyncMock, return_value = {"content": self._FORM}):
+            assert await test_extractor._extract_shipping_options_from_edit_form(123) == ["Hermes_Päckchen", "Hermes_S"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [TimeoutError("t"), AssertionError("404")])
+    # pylint: disable=protected-access
+    async def test_unavailable_form_returns_none(self, test_extractor:extract_module.AdExtractor, failure:Exception) -> None:
+        with patch.object(test_extractor, "web_request", new_callable = AsyncMock, side_effect = failure):
+            assert await test_extractor._extract_shipping_options_from_edit_form(123) is None
+
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_unknown_or_missing_codes_return_none(self, test_extractor:extract_module.AdExtractor) -> None:
+        with patch.object(test_extractor, "web_request", new_callable = AsyncMock, return_value = {"content": "<form></form>"}):
+            assert await test_extractor._extract_shipping_options_from_edit_form(123) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shipping_text", ["+ Versand ab 0,99 €", "Versand möglich"])
+    # pylint: disable=protected-access
+    async def test_edit_form_is_read_before_price_api(self, test_extractor:extract_module.AdExtractor, shipping_text:str) -> None:
+        """With a usable edit form the price API is never requested, so its timeout cannot drop the options."""
+        edit_form = AsyncMock(return_value = ["Hermes_Päckchen", "DHL_2"])
+        with (
+            patch.object(test_extractor, "page", MagicMock()),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = shipping_text),
+            patch.object(test_extractor, "web_request", new_callable = AsyncMock, side_effect = TimeoutError("price API down")) as req,
+            patch.object(test_extractor, "_extract_shipping_options_from_edit_form", edit_form),
+        ):
+            result = await test_extractor._extract_shipping_info_from_ad_page(ad_id = 123)
+        assert result == ("SHIPPING", None, ["Hermes_Päckchen", "DHL_2"])
+        edit_form.assert_awaited_once_with(123)
+        req.assert_not_called()
+
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_price_match_is_fallback_without_edit_form(self, test_extractor:extract_module.AdExtractor) -> None:
+        """Without usable edit form options the price is matched against the shipping-options API."""
+        price_api = {"content": json.dumps({"data": {"shippingOptionsResponse": {"options": [
+            {"id": "DHL_001", "priceInEuroCent": 619, "packageSize": "SMALL"},
+        ]}}})}
+        with (
+            patch.object(test_extractor, "page", MagicMock()),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = "+ Versand ab 6,19 €"),
+            patch.object(test_extractor, "web_request", new_callable = AsyncMock, return_value = price_api),
+            patch.object(test_extractor, "_extract_shipping_options_from_edit_form", new_callable = AsyncMock, return_value = None),
+        ):
+            assert await test_extractor._extract_shipping_info_from_ad_page(ad_id = 123) == ("SHIPPING", 6.19, ["DHL_2"])
+
+    @pytest.mark.asyncio
+    # pylint: disable=protected-access
+    async def test_pickup_ads_do_not_read_the_edit_form(self, test_extractor:extract_module.AdExtractor) -> None:
+        """Pickup-only ads need no extra request."""
+        edit_form = AsyncMock(return_value = ["DHL_2"])
+        with (
+            patch.object(test_extractor, "page", MagicMock()),
+            patch.object(test_extractor, "web_text", new_callable = AsyncMock, return_value = "Nur Abholung"),
+            patch.object(test_extractor, "_extract_shipping_options_from_edit_form", edit_form),
+        ):
+            assert await test_extractor._extract_shipping_info_from_ad_page(ad_id = 123) == ("PICKUP", None, None)
+        edit_form.assert_not_called()

@@ -8,11 +8,12 @@ submit click, confirmation polling, and fallback recovery when the
 confirmation page redirects too fast to inspect the URL directly.
 """
 
-import json
+import html
 import re
+import sys
 import urllib.parse as urllib_parse
 from gettext import gettext as _
-from typing import Any, Final
+from typing import Final, Literal
 
 from nodriver.core.connection import ProtocolException
 
@@ -20,7 +21,8 @@ from . import captcha_flow, published_ads
 from .model.ad_model import Ad, AdUpdateStrategy
 from .model.config_model import CaptchaConfig
 from .utils import loggers as _loggers
-from .utils.exceptions import FormValidationError, PublishSubmissionUncertainError
+from .utils import page_scripts
+from .utils.exceptions import AdFormValidationError, ManualPackageSelectionRequiredError, PublishSubmissionUncertainError
 from .utils.misc import ainput
 from .utils.web_scraping_mixin import By, WebScrapingMixin
 
@@ -31,18 +33,38 @@ _PUBLISHED_AD_RECOVERY_DELAYS_MS:Final[tuple[int, ...]] = (0, 1_000, 2_000, 4_00
 async def _is_idless_publish_success_page(web:WebScrapingMixin) -> bool:
     """Detect the redesigned successful publish page that exposes no ad ID."""
     try:
-        result = await web.web_execute(r"""
-(() => {
-    const bodyText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
-    const hasManageAdsControl = [...document.querySelectorAll('a, button')].some((element) =>
-        (element.innerText || '').replace(/\s+/g, ' ').trim().includes('Zu meinen Anzeigen')
-    );
-    return bodyText.includes('Geschafft!') && hasManageAdsControl;
-})()
-""")
+        result = await web.web_execute(page_scripts.call("idless_success_page"))
     except (TimeoutError, ProtocolException):
         return False
     return result is True
+
+
+async def _is_update_success_page(web:WebScrapingMixin, *, root_url:str, ad_id:int | None) -> bool:
+    """Bind the native update success marker to the submitted ad."""
+    if ad_id is None:
+        return False
+    try:
+        snapshot = await web.web_execute("({pageType: window.pageType, referrer: document.referrer})")
+    except (TimeoutError, ProtocolException):
+        return False
+    if not isinstance(snapshot, dict) or snapshot.get("pageType") != "EditAdSuccess":
+        return False
+    if not isinstance(snapshot.get("referrer"), str):
+        return False
+    try:
+        referrer = urllib_parse.urlparse(snapshot["referrer"])
+        root = urllib_parse.urlparse(root_url)
+        ids = urllib_parse.parse_qs(referrer.query, keep_blank_values = True).get("adId", [])
+        return (
+            (referrer.scheme, referrer.netloc) == (root.scheme, root.netloc)
+            and referrer.path == "/p-anzeige-bearbeiten.html"
+            and len(ids) == 1
+            and ids[0].isascii()
+            and ids[0].isdecimal()
+            and int(ids[0]) == ad_id
+        )
+    except ValueError:
+        return False
 
 
 async def _try_recover_ad_id_from_published_ads(
@@ -57,10 +79,11 @@ async def _try_recover_ad_id_from_published_ads(
     Recovery makes four strict fetch attempts, after delays of 0, 1, 2, and 4
     seconds. It returns ``None`` when the pre-submit baseline is unavailable,
     no unique match appears, or multiple matching candidates make the result
-    ambiguous.
+    ambiguous. A baseline invalidated by an earlier uncertain submission must
+    not be used, even after fetching a fresh inventory.
     """
     if known_published_ad_ids is None:
-        LOG.warning("Published-ad ID recovery skipped because the pre-submit list was incomplete")
+        LOG.warning("Published-ad ID recovery skipped because the pre-submit baseline is unavailable or no longer reliable")
         return None
 
     for delay_ms in _PUBLISHED_AD_RECOVERY_DELAYS_MS:
@@ -74,7 +97,8 @@ async def _try_recover_ad_id_from_published_ads(
 
         candidates:set[int] = set()
         for published_ad in current_ads:
-            if published_ad.get("title") != title:
+            raw_title = published_ad.get("title")
+            if raw_title != title and (not isinstance(raw_title, str) or html.unescape(raw_title) != title):
                 continue
             raw_id = published_ad.get("id")
             if raw_id is None:
@@ -158,109 +182,6 @@ async def _try_recover_ad_id_from_redirect(
     return None
 
 
-_ISLAND_ENVELOPE_LENGTH:Final[int] = 2
-_ISLAND_ARRAY_TYPE:Final[int] = 1
-
-# Visible field errors (e.g. "Bitte gib einen Wert ein.") left on the form after
-# the submit click, each paired with the form field it belongs to, plus the raw
-# props of the form island that describe the category attributes.
-_FORM_FIELD_ERRORS_SCRIPT:Final[str] = r"""
-(() => {
-    const normalize = (text) => (text || '').replace(/\s+/g, ' ').trim();
-    const errors = [];
-    for (const element of document.querySelectorAll('.text-critical')) {
-        const message = normalize(element.innerText);
-        if (!message || !element.getClientRects().length) continue;
-        let node = element.parentElement;
-        let field = null;
-        for (let depth = 0; node && node !== document.body && !field && depth < 5; depth++) {
-            field = node.querySelector('input[name^="attributeMap["], input[id], textarea[id], select[id]');
-            node = node.parentElement;
-        }
-        if (!field) continue;
-        const match = /^attributeMap\[(.+)\]$/.exec(field.name || '');
-        const key = match ? match[1] : null;
-        const fieldId = key || field.id || null;
-        const label = fieldId ? document.querySelector(`label[for="${CSS.escape(fieldId)}"]`) : null;
-        errors.push({key, id: fieldId, label: label ? normalize(label.innerText) : null, message});
-    }
-    const island = [...document.querySelectorAll('astro-island')]
-        .find((candidate) => (candidate.getAttribute('props') || '').includes('attributeId'));
-    return JSON.stringify({errors, props: island ? island.getAttribute('props') : null});
-})()
-"""
-
-
-def _unwrap_island_value(value:Any) -> Any:
-    """Recursively unwrap Astro island props from their ``[type, value]`` envelopes."""
-    if isinstance(value, list) and len(value) == _ISLAND_ENVELOPE_LENGTH and isinstance(value[0], int):
-        inner = value[1]
-        if value[0] == _ISLAND_ARRAY_TYPE and isinstance(inner, list):
-            return [_unwrap_island_value(item) for item in inner]
-        return _unwrap_island_value(inner)
-    if isinstance(value, dict):
-        return {key: _unwrap_island_value(item) for key, item in value.items()}
-    return value
-
-
-def _attribute_options_by_id(raw_props:str | None) -> dict[str, list[tuple[str, str]]]:
-    """Map each category attribute ID in the form island props to its (value, label) options."""
-    if not raw_props:
-        return {}
-    try:
-        props = _unwrap_island_value(json.loads(raw_props))
-    except json.JSONDecodeError:
-        return {}
-
-    options_by_id:dict[str, list[tuple[str, str]]] = {}
-    pending:list[Any] = [props]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, dict):
-            attribute_id = node.get("attributeId")
-            options = node.get("localizedOptions")
-            if isinstance(attribute_id, str) and isinstance(options, list):
-                options_by_id[attribute_id] = [
-                    (str(option["value"]), str(option.get("localizedValue") or option["value"]))
-                    for option in options
-                    if isinstance(option, dict) and option.get("value") is not None
-                ]
-            pending.extend(node.values())
-        elif isinstance(node, list):
-            pending.extend(node)
-    return options_by_id
-
-
-def _describe_form_field_error(error:dict[str, Any], options_by_id:dict[str, list[tuple[str, str]]]) -> str:
-    """Describe one field error, naming the ad YAML key and allowed values for category attributes."""
-    label = error.get("label") or error.get("id") or "?"
-    description = f"'{label}': {error.get('message')}"
-    key = error.get("key")
-    if not isinstance(key, str):
-        return description
-    # special_attributes keys carry a type suffix that publishing strips again (art_s -> art).
-    description += f" [special_attributes key: {key.rsplit('.', maxsplit = 1)[-1]}_s"
-    options = options_by_id.get(key)
-    if options:
-        description += "; allowed values: " + ", ".join(f"{value} ({text})" for value, text in options)
-    return description + "]"
-
-
-async def _collect_form_field_errors(web:WebScrapingMixin) -> list[str]:
-    """Return a description of every field error the ad form is still showing, if any."""
-    try:
-        raw = await web.web_execute(_FORM_FIELD_ERRORS_SCRIPT)
-        result = json.loads(raw) if isinstance(raw, str) else None
-    except Exception as ex:  # noqa: BLE001 - a failed scan must fall through to the uncertain-submission path
-        LOG.debug("Form field error scan failed (%s)", type(ex).__name__)
-        return []
-    if not isinstance(result, dict) or not isinstance(result.get("errors"), list):
-        return []
-
-    options_by_id = _attribute_options_by_id(result.get("props"))
-    return [_describe_form_field_error(error, options_by_id) for error in result["errors"] if isinstance(error, dict)]
-
-
 _SUBMIT_LABELS:Final[tuple[str, ...]] = (
     "Anzeige aufgeben",
     "\u00c4nderungen speichern",
@@ -268,42 +189,258 @@ _SUBMIT_LABELS:Final[tuple[str, ...]] = (
 )
 
 
-async def _click_submit_button(web:WebScrapingMixin) -> None:
-    """Find and click the submit button across page variants.
+def _submit_button_script(action:Literal["inspect", "submit", "next"]) -> str:
+    """Script that inspects or clicks the editor's submit or next-step button."""
+    return page_scripts.call("submit_button", action, _SUBMIT_LABELS)
 
-    Uses JS to locate the <button> element (not a child span/div) containing
-    the label text, ensuring the click reaches the actual button.  Wrapped in
-    ``web_await`` to retry because React may not have re-rendered the submit
-    button after a deferred title update or captcha solve.
+
+_DRAFT_LABEL:Final[str] = "Entwurf speichern"
+_DRAFT_CONFIRMATION:Final[str] = "Entwurf gespeichert"
+
+
+def _draft_button_script(action:Literal["inspect", "click", "confirmed"]) -> str:
+    """Script that inspects or clicks the editor's "Entwurf speichern" button, or reads the confirmation."""
+    return page_scripts.call("draft_button", action, _DRAFT_LABEL, _DRAFT_CONFIRMATION)
+
+
+async def submit_draft(web:WebScrapingMixin, ad_cfg:Ad, *, captcha_config:CaptchaConfig) -> None:
+    """Save the filled ad form as a draft. Never publishes and clicks at most once.
+
+    Raises:
+        TimeoutError: The draft button was not found exactly once; nothing was clicked.
+        PublishSubmissionUncertainError: The click happened but no confirmation appeared.
+            The draft may exist, so the caller must not retry (a retry creates a duplicate draft).
     """
+    await captcha_flow.check_and_wait_for_captcha(web, captcha_config, is_login_page = False, page_context = "draft operation")
+    # Same React re-render workaround as submit_and_confirm_ad(): set the title last.
+    await web.web_set_input_value("ad-title", ad_cfg.title)
 
-    async def _find_and_click() -> bool:
-        """Attempt to find and click a submit button for any known label."""
-        for label in _SUBMIT_LABELS:
-            clicked = await web.web_execute(f"""
-            (() => {{
-                const buttons = document.querySelectorAll('button');
-                for (const btn of buttons) {{
-                    if (btn.textContent.trim().includes('{label}')) {{
-                        btn.click();
-                        return true;
-                    }}
-                }}
-                return false;
-            }})()
-            """)
-            if clicked:
-                return True
-        return False
+    async def _inspect() -> bool:
+        """Read-only: True once exactly one draft button is available."""
+        return bool(await web.web_execute(_draft_button_script("inspect")) == "draft")
+
+    await web.web_await(_inspect, timeout_error_message = str(_("Could not find draft button")))
+    # The single click runs outside polling.
+    try:
+        clicked = await web.web_execute(_draft_button_script("click"))
+    except (TimeoutError, ProtocolException) as ex:
+        raise PublishSubmissionUncertainError(_("draft may have been saved; check your drafts before retrying")) from ex
+    if clicked != "clicked":
+        raise TimeoutError(_("Could not find draft button"))
+
+    async def _confirmed() -> bool:
+        return await web.web_execute(_draft_button_script("confirmed")) is True
 
     try:
-        await web.web_await(
-            _find_and_click,
-            timeout_error_message = str(_("Could not find submit button")),
+        await web.web_await(_confirmed, timeout = web.timeout("publishing_confirmation"))
+    except (TimeoutError, ProtocolException) as ex:
+        raise PublishSubmissionUncertainError(_("draft may have been saved; check your drafts before retrying")) from ex
+
+
+async def _find_submit_button(web:WebScrapingMixin) -> object:
+    """Wait for a submit control without performing any click inside polling."""
+    async def _inspect() -> object:
+        """Read the available submit action without clicking any control."""
+        return await web.web_execute(_submit_button_script("inspect"))
+
+    return await web.web_await(_inspect, timeout_error_message = str(_("Could not find submit button")))
+
+
+async def _click_final_submit_button(web:WebScrapingMixin) -> None:
+    """Attempt one final click, treating a lost response as an uncertain publish."""
+    try:
+        submitted = await web.web_execute(_submit_button_script("submit"))
+    except (TimeoutError, ProtocolException) as ex:
+        raise PublishSubmissionUncertainError(_("submission may have succeeded before failure")) from ex
+    if submitted is False:
+        # The script explicitly found no button and performed no click.
+        raise TimeoutError(_("Could not find submit button"))
+    if submitted is not True:
+        # The script only returns booleans; any other value means the page context
+        # changed mid-call, so a click may already have happened.
+        raise PublishSubmissionUncertainError(_("submission may have succeeded before failure"))
+
+
+async def _submit_free_basis_package(web:WebScrapingMixin) -> None:
+    """Choose the verified free package, then submit once outside retry polling."""
+    failure_message = _("The free Basis package could not be verified; the ad was not published")
+
+    async def _wait_for_package(*, selected:bool = False) -> None:
+        """Poll read-only state; carry rejection out of the retry predicate."""
+        async def _check_state() -> dict[str, object] | None:
+            """Return package readiness or editor errors without publishing the ad."""
+            errors = await _get_form_validation_errors(web)
+            if errors:
+                return {"errors": errors}
+            result = await web.web_execute(page_scripts.call("free_basis_package", "inspect"))
+            if not isinstance(result, dict):
+                return None
+            if result.get("state") == "unsafe" or (
+                result.get("state") == "ready" and (not selected or (result.get("selected") and result.get("submitReady")))
+            ):
+                return result
+            return None
+
+        # No final submit has been attempted: transport failures remain retryable.
+        state = await web.web_await(_check_state)
+        if state is None:
+            raise AdFormValidationError(failure_message)
+        errors = state.get("errors")
+        if isinstance(errors, list):
+            raise AdFormValidationError(_("Ad form validation failed: %s") % "; ".join(errors))
+        if state.get("state") == "unsafe":
+            raise AdFormValidationError(failure_message)
+
+    await _wait_for_package()
+    result = await web.web_execute(page_scripts.call("free_basis_package", "select"))
+    if not isinstance(result, dict) or result.get("state") == "unsafe":
+        raise AdFormValidationError(failure_message)
+    await _wait_for_package(selected = True)
+    try:
+        result = await web.web_execute(page_scripts.call("free_basis_package", "submit"))
+    except (TimeoutError, ProtocolException) as ex:
+        # The final click may already have published the ad; never retry it.
+        raise PublishSubmissionUncertainError(_("submission may have succeeded before failure")) from ex
+    if isinstance(result, dict) and result.get("state") == "unsafe":
+        raise AdFormValidationError(failure_message)
+    if not isinstance(result, dict) or result.get("state") != "submitted":
+        raise PublishSubmissionUncertainError(_("submission may have succeeded before failure"))
+
+
+def _require_interactive_terminal() -> None:
+    """Manual package selection needs a user at a terminal to confirm in the browser."""
+    if sys.stdin is None or not sys.stdin.isatty():
+        raise ManualPackageSelectionRequiredError(
+            _("Manual package selection requires an interactive terminal; configure publishing.package_selection: BASIS for automatic free-package publication")
+        )
+
+
+async def _wait_for_manual_package_submission(web:WebScrapingMixin) -> None:
+    """Let the user select and publish; refuse to confirm a remaining draft."""
+    _require_interactive_terminal()
+    failure_message = _("Manual package publication was not confirmed; check your listings before retrying")
+    try:
+        await ainput(_("Choose a package and finish publishing in the browser, then press Enter to continue..."))
+        still_editing = await web.web_execute(
+            "window.location.pathname.startsWith('/p-anzeigentypauswahl/')"
+            " || window.location.pathname === '/p-anzeige-aufgeben-schritt2.html'"
+        )
+    except (EOFError, OSError, TimeoutError, ProtocolException) as ex:
+        # A human may have submitted already. Never retry an uncertain publish.
+        raise PublishSubmissionUncertainError(failure_message) from ex
+    if still_editing is not False:
+        raise PublishSubmissionUncertainError(failure_message)
+
+
+async def _get_form_validation_errors(web:WebScrapingMixin) -> list[str]:
+    """Read visible field errors from the ad form without collecting field values."""
+    result = await web.web_execute(page_scripts.call("form_validation_errors"))
+    return [error for error in result if isinstance(error, str) and error.strip()] if isinstance(result, list) else []
+
+
+async def _confirm_image_hint_before_package_page(web:WebScrapingMixin) -> None:
+    """Confirm the no-image hint that "Nächster Schritt" shows before the package page.
+
+    Waits (bounded) for either the hint or the package page; only the hint is clicked,
+    and only once. Anything else (e.g. editor validation errors) is left to the caller's
+    package-page polling, which reports it.
+    """
+    try:
+        outcome = await web.web_await(
+            lambda: web.web_execute(page_scripts.call("next_step_outcome")),
+            timeout = web.timeout("page_load"),
         )
     except TimeoutError:
-        raise TimeoutError(_("Could not find submit button")) from None
-    await web.web_sleep()
+        return
+    if outcome == "hint":
+        # The draft exists already: a vanished hint must not raise a retryable TimeoutError.
+        hint = await web.web_probe(By.TEXT, "Ohne Bild ver\u00f6ffentlichen", timeout = web.timeout("quick_dom"))
+        if hint is not None:
+            await hint.click()
+
+
+async def _click_submit_button(
+    web:WebScrapingMixin,
+    *,
+    package_selection:Literal["BASIS", "MANUAL"] = "MANUAL",
+) -> None:
+    """Poll read-only button state, then click once outside retry polling.
+
+    Package selection stays manual unless BASIS is explicitly configured.
+    A draft-only next step can fail with a retryable transport error; after
+    attempting a final publish click, an unknown outcome is never retryable.
+    """
+    state = await _find_submit_button(web)
+    if state in {"next", "package"} and package_selection != "BASIS":
+        # Fail before "Nächster Schritt" creates a draft that nobody finishes.
+        _require_interactive_terminal()
+    if state == "next":
+        # This creates a draft, not a published listing. Preserve retryable
+        # TimeoutError/ProtocolException instead of claiming form rejection.
+        continued = await web.web_execute(_submit_button_script("next"))
+        if continued is not True:
+            raise TimeoutError(_("Could not continue to package selection; the ad was not published"))
+        await _confirm_image_hint_before_package_page(web)
+    if state in {"next", "package"}:
+        if package_selection == "BASIS":
+            await _submit_free_basis_package(web)
+        else:
+            await _wait_for_manual_package_submission(web)
+    else:
+        await _click_final_submit_button(web)
+    try:
+        await web.web_sleep()
+    except (TimeoutError, ProtocolException) as ex:
+        raise PublishSubmissionUncertainError(_("submission may have succeeded before failure")) from ex
+
+
+_UPSELL_SKIP_LABEL_SELECTORS:Final[tuple[tuple[By, str], ...]] = (
+    (By.TEXT, "Ohne Top-Anzeige weiter"),
+    (By.TEXT, "Ohne Hochschieben weiter"),
+)
+
+
+async def _handle_post_submit_prompts(web:WebScrapingMixin, *, has_images:bool) -> None:
+    """Dismiss optional prompts before waiting for publication confirmation."""
+    quick_dom = web.timeout("quick_dom")
+
+    # PostListingForm v2 may show an "Effektiver verkaufen" upsell
+    # dialog after clicking submit.  Dismiss it so the actual form
+    # POST can proceed.
+    upsell_dialog_text = await web.web_probe(By.TEXT, "Effektiver verkaufen", timeout = quick_dom)
+    if upsell_dialog_text is not None:
+        LOG.info("Dismissing upsell dialog...")
+        # The skip label depends on the offered feature: "Ohne Top-Anzeige weiter"
+        # (TOP_AD) or "Ohne Hochschieben weiter" (BUMP_UP). Both are current.
+        dismiss_btn, _matched_index = await web.web_find_first_available(
+            _UPSELL_SKIP_LABEL_SELECTORS,
+            timeout = quick_dom,
+            key = "quick_dom",
+            description = "upsell_dialog(skip)",
+        )
+        await dismiss_btn.click()
+        await web.web_sleep(500)  # let the dialog close animation finish
+
+    imprint_btn = await web.web_probe(By.ID, "imprint-guidance-submit", timeout = quick_dom)
+    if imprint_btn is not None:
+        await imprint_btn.click()
+
+    # check for no image question
+    if not has_images:
+        image_hint_button = await web.web_probe(By.TEXT, "Ohne Bild ver\u00f6ffentlichen", timeout = quick_dom)
+        if image_hint_button is not None:
+            await image_hint_button.click()
+
+    #############################
+    # wait for payment form if commercial account is used
+    #############################
+    payment_form = await web.web_probe(By.ID, "myftr-shppngcrt-frm", timeout = quick_dom)
+    if payment_form is not None:
+        LOG.warning("############################################")
+        LOG.warning("# Payment form detected! Please proceed with payment.")
+        LOG.warning("############################################")
+        await web.web_scroll_page_down()
+        await ainput(_("Press a key to continue..."))
 
 
 async def submit_and_confirm_ad(
@@ -314,6 +451,7 @@ async def submit_and_confirm_ad(
     *,
     captcha_config:CaptchaConfig,
     root_url:str,
+    package_selection:Literal["BASIS", "MANUAL"] = "MANUAL",
     known_published_ad_ids:frozenset[int] | None = None,
 ) -> int:
     """Submit the ad form, handle post-submit dialogs, wait for confirmation,
@@ -323,10 +461,11 @@ async def submit_and_confirm_ad(
         The published ad ID.
 
     Raises:
+        AdFormValidationError: The form explicitly rejected the submitted values.
+        ManualPackageSelectionRequiredError: Package selection requires an
+            interactive terminal before any final publication attempt.
         PublishSubmissionUncertainError: The submission may have succeeded
             but the ad ID could not be recovered.
-        FormValidationError: The form stayed open with field errors, so
-            nothing was submitted.
         RuntimeError: An internal invariant was violated (ad_id is None
             despite the recovery path).
     """
@@ -349,66 +488,50 @@ async def submit_and_confirm_ad(
     #############################
     # submit
     #############################
-    # Click is retryable — no submission can have occurred before this point.
+    # Button discovery is retryable; the final click runs once outside polling.
     # Edit page uses 'Änderungen speichern' or 'Anzeige speichern'; publish page uses 'Anzeige aufgeben'
     pre_submit_referrer = str(await web.web_execute("document.referrer") or "")
-    await _click_submit_button(web)
+    await _click_submit_button(web, package_selection = package_selection)
 
-    # Everything after the first click is uncertain: the ad may already have been submitted.
+    # After the first click, only explicit form rejection proves submission failed.
     ad_id:int | None = None
     idless_success_detected = False
+    validation_errors:list[str] = []
+
+    async def _check_idless_success() -> bool:
+        if mode == AdUpdateStrategy.MODIFY and await _is_update_success_page(web, root_url = root_url, ad_id = ad_cfg.id):
+            return True
+        return await _is_idless_publish_success_page(web)
+
     try:
-        quick_dom = web.timeout("quick_dom")
+        validation_errors = await _get_form_validation_errors(web)
+        if validation_errors:
+            raise AdFormValidationError(_("Ad form validation failed: %s") % "; ".join(validation_errors))
 
-        # PostListingForm v2 may show an "Effektiver verkaufen" upsell
-        # dialog after clicking submit.  Dismiss it so the actual form
-        # POST can proceed.
-        upsell_dialog_text = await web.web_probe(By.TEXT, "Effektiver verkaufen", timeout = quick_dom)
-        if upsell_dialog_text is not None:
-            LOG.info("Dismissing upsell dialog...")
-            dismiss_btn = await web.web_find(By.TEXT, "Ohne Hochschieben weiter", timeout = quick_dom)
-            await dismiss_btn.click()
-            await web.web_sleep(500)  # let the dialog close animation finish
-
-        imprint_btn = await web.web_probe(By.ID, "imprint-guidance-submit", timeout = quick_dom)
-        if imprint_btn is not None:
-            await imprint_btn.click()
-
-        # check for no image question
-        if not ad_cfg.images:
-            image_hint_button = await web.web_probe(By.TEXT, "Ohne Bild ver\u00f6ffentlichen", timeout = quick_dom)
-            if image_hint_button is not None:
-                await image_hint_button.click()
-
-        #############################
-        # wait for payment form if commercial account is used
-        #############################
-        payment_form = await web.web_probe(By.ID, "myftr-shppngcrt-frm", timeout = quick_dom)
-        if payment_form is not None:
-            LOG.warning("############################################")
-            LOG.warning("# Payment form detected! Please proceed with payment.")
-            LOG.warning("############################################")
-            await web.web_scroll_page_down()
-            await ainput(_("Press a key to continue..."))
+        await _handle_post_submit_prompts(web, has_images = bool(ad_cfg.images))
 
         confirmation_timeout = web.timeout("publishing_confirmation")
 
         async def _check_confirmation_state() -> bool:
-            """Check whether the submitted ad has reached a confirmed state.
-
-            Polls the confirmation page indicators and returns the ad ID when
-            confirmation is detected, or raises on timeout.
-            """
-            nonlocal idless_success_detected
+            """Stop polling on confirmation or explicit form rejection."""
+            nonlocal ad_id, idless_success_detected, validation_errors
             url = str(await web.web_execute("window.location.href"))
             if "p-anzeige-aufgeben-bestaetigung.html?adId=" in url:
+                query = urllib_parse.parse_qs(urllib_parse.urlparse(url).query)
+                ad_id = int(query.get("adId", [])[0])
                 return True
-            if await _is_idless_publish_success_page(web):
+            if await _check_idless_success():
                 idless_success_detected = True
                 return True
-            return False
+            validation_errors = await _get_form_validation_errors(web)
+            # web_await retries predicate exceptions. Return a terminal state
+            # and raise outside it so deterministic rejection fails promptly.
+            return bool(validation_errors)
 
         await web.web_await(_check_confirmation_state, timeout = confirmation_timeout)
+
+        if validation_errors:
+            raise AdFormValidationError(_("Ad form validation failed: %s") % "; ".join(validation_errors))
 
         if idless_success_detected:
             if mode == AdUpdateStrategy.MODIFY:
@@ -442,25 +565,18 @@ async def submit_and_confirm_ad(
                     "Confirmation page exposed no ad ID; recovered ad ID %s from the published ads list",
                     ad_id,
                 )
-        else:
-            # Use the live URL because the page object URL may be stale after redirects.
-            current_url = str(await web.web_execute("window.location.href"))
-            current_url_query_params = urllib_parse.parse_qs(urllib_parse.urlparse(current_url).query)
-            ad_id = int(current_url_query_params.get("adId", [])[0])
-
     except (TimeoutError, ProtocolException, IndexError, ValueError, TypeError) as ex:
-        # The confirmation page may have auto-redirected before we could poll it,
-        # or the URL was redirected between polling and extraction (race condition).
-        # Try to recover the ad ID from tracking data on the current page.
-        # A form still showing field errors was validated client-side and never sent.
-        if field_errors := await _collect_form_field_errors(web):
-            raise FormValidationError(field_errors) from ex
-
-        LOG.debug("Confirmation URL polling or extraction failed (%s), attempting tracking data fallback...", type(ex).__name__)
+        LOG.debug(
+            "Post-submit confirmation failed (%s): %s; attempting success-page and tracking recovery",
+            type(ex).__name__, ex, exc_info = True,
+        )
         recovered_from_tracking = False
         try:
-            ad_id = await _try_recover_ad_id_from_redirect(web, pre_submit_referrer = pre_submit_referrer)
-            recovered_from_tracking = ad_id is not None
+            if mode == AdUpdateStrategy.MODIFY and await _check_idless_success():
+                ad_id = ad_cfg.id
+            if ad_id is None:
+                ad_id = await _try_recover_ad_id_from_redirect(web, pre_submit_referrer = pre_submit_referrer)
+                recovered_from_tracking = ad_id is not None
         except Exception as fallback_ex:  # noqa: BLE001
             LOG.debug("Tracking data fallback failed: %s", fallback_ex)
 

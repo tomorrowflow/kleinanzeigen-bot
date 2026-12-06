@@ -5,13 +5,15 @@ import os
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from ruamel.yaml import YAML as _YAML
 
 from kleinanzeigen_bot._version import __version__
 from kleinanzeigen_bot.app import KleinanzeigenBot
+from kleinanzeigen_bot.login_flow import LoginDetectionReason, LoginDetectionResult
+from kleinanzeigen_bot.model.ad_model import Ad
 from kleinanzeigen_bot.model.config_model import Config
 from kleinanzeigen_bot.runtime_config import RuntimeState
 from kleinanzeigen_bot.utils import xdg_paths
@@ -73,7 +75,7 @@ class TestKleinanzeigenBotInitialization:
             patch.object(test_bot, "close_browser_session", new_callable = AsyncMock),
             patch("kleinanzeigen_bot.update_checker.UpdateChecker", DummyUpdateChecker),
         ):
-            await test_bot.run(["app", command])
+            await test_bot.run(["app", command, *(["--ads=all"] if command == "delete" else [])])
 
         expected_state_path = (tmp_path / "config.yaml").resolve().parent / ".temp" / "update_check_state.json"
         assert update_checker_calls == [(test_bot.config, expected_state_path)]
@@ -271,8 +273,32 @@ class TestKleinanzeigenBotAdOperations:
     async def test_run_delete_command_no_ads(self, test_bot:KleinanzeigenBot, mock_config_setup:None) -> None:  # pylint: disable=unused-argument
         """Test running delete command with no ads."""
         with patch.object(test_bot, "load_ads", return_value = []):
-            await test_bot.run(["script.py", "delete"])
+            await test_bot.run(["script.py", "delete", "--ads=all"])
             assert test_bot.command == "delete"
+
+    @pytest.mark.asyncio
+    async def test_run_delete_online_all_ignores_local_ads(self, test_bot:KleinanzeigenBot, mock_config_setup:None) -> None:  # pylint: disable=unused-argument
+        """--ads=online-all deletes what the account lists online and never loads local ad files."""
+        with (
+            patch.object(test_bot, "load_ads") as load_ads,
+            patch.object(test_bot, "_open_logged_in_browser", new_callable = AsyncMock),
+            patch("kleinanzeigen_bot.delete_flow.delete_all_online_ads", new_callable = AsyncMock) as mock_delete_all,
+            patch("kleinanzeigen_bot.delete_flow.delete_ads", new_callable = AsyncMock) as mock_delete_ads,
+        ):
+            await test_bot.run(["script.py", "delete", "--ads=online-all"])
+        mock_delete_all.assert_awaited_once()
+        mock_delete_ads.assert_not_called()
+        load_ads.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("args", [["delete"], ["delete", "--ads=bogus"], ["delete", "--ads=all,due"],
+                             ["delete", "--ads=online-all,due"], ["delete", "--ads=online-all,1"]])
+    async def test_run_delete_command_requires_valid_selector(self, test_bot:KleinanzeigenBot, mock_config_setup:None, args:list[str]) -> None:  # pylint: disable=unused-argument
+        """Delete is irreversible: missing or invalid --ads must abort before loading ads."""
+        with patch.object(test_bot, "load_ads") as load_ads, pytest.raises(SystemExit) as exc:
+            await test_bot.run(["script.py", *args])
+        assert exc.value.code == 2
+        load_ads.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_run_publish_command_no_ads(self, test_bot:KleinanzeigenBot, mock_config_setup:None) -> None:  # pylint: disable=unused-argument
@@ -280,6 +306,44 @@ class TestKleinanzeigenBotAdOperations:
         with patch.object(test_bot, "load_ads", return_value = []):
             await test_bot.run(["script.py", "publish"])
             assert test_bot.command == "publish"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("args", [["draft"], ["draft", "--ads=new"]])
+    async def test_run_draft_command_saves_new_ads(self, test_bot:KleinanzeigenBot, mock_config_setup:None, args:list[str]) -> None:  # pylint: disable=unused-argument
+        """The draft command loads new ads, opens the logged-in browser and hands them to save_ad_drafts."""
+        ads:list[tuple[str, Ad, dict[str, Any]]] = [("ad.yaml", MagicMock(spec = Ad), {})]
+        with (
+            patch.object(test_bot, "load_ads", return_value = ads) as load_ads,
+            patch.object(test_bot, "_open_logged_in_browser", new_callable = AsyncMock) as open_browser,
+            patch("kleinanzeigen_bot.publishing_workflow.save_ad_drafts", new_callable = AsyncMock) as save_drafts,
+        ):
+            await test_bot.run(["script.py", *args])
+        assert test_bot.command == "draft"
+        assert test_bot.ads_selector == "new"
+        load_ads.assert_called_once_with()
+        open_browser.assert_awaited_once()
+        save_drafts.assert_awaited_once_with(test_bot, ads, root_url = test_bot.root_url, config = test_bot.config)
+
+    @pytest.mark.asyncio
+    async def test_run_draft_command_without_new_ads(self, test_bot:KleinanzeigenBot, mock_config_setup:None) -> None:  # pylint: disable=unused-argument
+        """Without new ads nothing is opened or saved."""
+        with (
+            patch.object(test_bot, "load_ads", return_value = []),
+            patch.object(test_bot, "_open_logged_in_browser", new_callable = AsyncMock) as open_browser,
+            patch("kleinanzeigen_bot.publishing_workflow.save_ad_drafts", new_callable = AsyncMock) as save_drafts,
+        ):
+            await test_bot.run(["script.py", "draft"])
+        open_browser.assert_not_awaited()
+        save_drafts.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("selector", ["all", "due", "123"])
+    async def test_run_draft_command_rejects_other_selectors(self, test_bot:KleinanzeigenBot, mock_config_setup:None, selector:str) -> None:  # pylint: disable=unused-argument
+        """Drafts are always new ads: any other explicit selector aborts before loading ads."""
+        with patch.object(test_bot, "load_ads") as load_ads, pytest.raises(SystemExit) as exc:
+            await test_bot.run(["script.py", "draft", f"--ads={selector}"])
+        assert exc.value.code == 2
+        load_ads.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_run_download_command_default_selector(self, test_bot:KleinanzeigenBot, mock_config_setup:None) -> None:  # pylint: disable=unused-argument
@@ -325,3 +389,85 @@ class TestKleinanzeigenBotAdManagement:
         with pytest.raises(SystemExit) as exc_info:
             await test_bot.run(["script.py", command, "--ads=invalid"])
         assert exc_info.value.code == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_manual_login_uses_persistent_visible_profile_and_verifies_account(test_bot:KleinanzeigenBot, confirmed:bool, tmp_path:Path) -> None:
+    """Manual login never submits credentials and always closes the managed session."""
+    test_bot.browser_config.use_private_window = False
+    test_bot.browser_config.arguments = ["--disable-dev-shm-usage"]
+    reason = LoginDetectionReason.USER_INFO_MATCH if confirmed else LoginDetectionReason.CTA_MATCH
+    with (
+        patch("sys.stdin.isatty", return_value = True),
+        patch.object(test_bot, "_bootstrap_runtime"),
+        patch.object(test_bot, "create_browser_session", new_callable = AsyncMock) as create,
+        patch.object(test_bot, "close_browser_session", new_callable = AsyncMock) as close,
+        patch.object(test_bot, "login", new_callable = AsyncMock) as automatic_login,
+        patch.object(test_bot, "web_open", new_callable = AsyncMock),
+        patch("kleinanzeigen_bot.login_flow.click_gdpr_banner", new_callable = AsyncMock),
+        patch("kleinanzeigen_bot.utils.misc.ainput", new_callable = AsyncMock),
+        patch.object(test_bot, "get_login_state", new_callable = AsyncMock, return_value = LoginDetectionResult(confirmed, reason)),
+    ):
+        if confirmed:
+            await test_bot.run(["app", "login", f"--config={tmp_path / 'config.yaml'}", "--workspace-mode=portable"])
+        else:
+            with pytest.raises(AssertionError, match = "Manual login could not be confirmed"):
+                await test_bot.run(["app", "login", f"--config={tmp_path / 'config.yaml'}", "--workspace-mode=portable"])
+        create.assert_awaited_once()
+        close.assert_awaited_once()
+        automatic_login.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("private", "arguments"), [
+    (True, []),
+    (False, ["--headless=new"]),
+    (False, ["--incognito"]),
+    (False, ["--guest"]),
+    (False, ["--inprivate"]),
+    (False, ["-inprivate"]),
+    (False, ["-headless=new"]),
+])
+async def test_manual_login_rejects_config_without_persistent_visible_session(
+    test_bot:KleinanzeigenBot, private:bool, arguments:list[str]
+) -> None:
+    test_bot.browser_config.use_private_window = private
+    test_bot.browser_config.arguments = arguments
+    with (
+        patch("sys.stdin.isatty", return_value = True),
+        patch.object(test_bot, "_bootstrap_runtime"),
+        patch.object(test_bot, "create_browser_session", new_callable = AsyncMock) as create,
+        pytest.raises(AssertionError, match = "persistent, visible browser session"),
+    ):
+        await test_bot._handle_login()
+    create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_manual_login_checks_state_when_reload_times_out(test_bot:KleinanzeigenBot) -> None:
+    test_bot.browser_config.use_private_window = False
+    test_bot.browser_config.arguments = []
+    with (
+        patch("sys.stdin.isatty", return_value = True),
+        patch.object(test_bot, "_bootstrap_runtime"),
+        patch.object(test_bot, "create_browser_session", new_callable = AsyncMock),
+        patch.object(test_bot, "web_open", new_callable = AsyncMock, side_effect = [None, TimeoutError()]),
+        patch("kleinanzeigen_bot.login_flow.click_gdpr_banner", new_callable = AsyncMock),
+        patch("kleinanzeigen_bot.utils.misc.ainput", new_callable = AsyncMock),
+        patch.object(test_bot, "get_login_state", new_callable = AsyncMock,
+                     return_value = LoginDetectionResult(True, LoginDetectionReason.USER_INFO_MATCH)) as state,
+    ):
+        await test_bot._handle_login()
+    state.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_manual_login_rejects_noninteractive_terminal(test_bot:KleinanzeigenBot) -> None:
+    with (
+        patch("sys.stdin.isatty", return_value = False),
+        patch.object(test_bot, "create_browser_session", new_callable = AsyncMock) as create,
+        pytest.raises(AssertionError, match = "interactive terminal"),
+    ):
+        await test_bot._handle_login()
+    create.assert_not_awaited()

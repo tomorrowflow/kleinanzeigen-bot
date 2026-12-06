@@ -99,6 +99,7 @@ The bot checks login status using a layered, DOM-first check (page elements only
 
    - Looks for `.mr-medium` element containing username
    - Falls back to `#user-email` ID
+   - Reads the element's visible (selection-based) text first; if that is empty — e.g. on the redesigned start page, whose marker header is `display: none` below 768px viewport width — it falls back to the element's `textContent`
    - Uses the `login_detection` timeout (default: 10.0 seconds with effective timeout with retry/backoff)
    - Minimizes bot detection by avoiding JSON API requests that normal users wouldn't trigger
 
@@ -147,6 +148,88 @@ diagnostics:
 ```
 
 > **Migration note:** The legacy key `diagnostics.login_detection_capture` is no longer used. Switch to `diagnostics.capture_on.login_detection` as shown above. If you keep using the old key, login-detection diagnostics will not be triggered.
+
+### Issue: Viewport too narrow (mobile layout)
+
+**Symptoms:**
+
+- The log contains `Browser viewport is only <n> pixels wide`
+- `Timeout navigating to SSO login page after <n>s` — the bot clicks the `Meins` navigation entry, but its submenu never opens
+- Clicks on elements that live in the page header have no effect, without raising an error
+
+**Cause:** kleinanzeigen.de serves its mobile layout below a viewport width of **768 pixels**. The desktop `<header>` is then `display: none`, and the navigation entries used to reach the ad list are no longer rendered. The elements remain in the DOM, so lookups still resolve them and the click itself does not fail — it simply has no effect, and the follow-up click on the submenu then times out.
+
+Login detection itself is **not** affected: `has_logged_in_marker` falls back to `textContent` (see [Issue: Bot fails to detect existing login session](#issue-bot-fails-to-detect-existing-login-session)), and the logged-out check matches a login link that sits outside the desktop header. A `SELECTOR_TIMEOUT` during login detection therefore has a different cause and should be investigated separately.
+
+Windows commonly stay too narrow because the randomized resize is skipped when no configured `humanization.viewport_sizes` entry fits the available screen. The window then keeps its initial size, which on small displays (Xvfb, VNC, small VMs, CI) can be well below the breakpoint.
+
+**Diagnosis:**
+
+```bash
+grep "Browser viewport is only" kleinanzeigen_bot.log
+```
+
+The width the browser actually reports can be checked in the browser console with `window.innerWidth` — that is the value CSS media queries evaluate against.
+
+**Fix:** make sure the window is at least 768 pixels wide; 1024 or more is recommended, since the desktop header is a fixed 970 pixels wide and overflows narrower windows.
+
+```yaml
+browser:
+  arguments:
+    - --window-size=1024,1080  # used as-is; disables the viewport_sizes randomization
+
+humanization:
+  viewport_sizes:  # every entry should be at least 768px wide; the randomization never goes below that
+    - 1920x1080
+    - 1366x768
+```
+
+On headless, Xvfb or VNC setups the display geometry is the actual limit:
+
+```bash
+Xvnc -geometry 1024x1080
+Xvfb :99 -screen 0 1024x1080x24
+```
+
+The bot only warns here and continues: ad pages and the login page render identically at any width, so runs that just download or extract ads keep working.
+
+### Issue: The bot logs in again on every run
+
+**Symptoms:**
+
+- `Logging in...` appears in the log on every run, although an earlier run logged in successfully
+- The login may end with `STILL_ON_PASSWORD_PAGE + IP_RANGE_BLOCKED` after a few runs
+
+**Cause:** the login lives in the browser profile, and each run only reuses the profile it is configured with. With an empty `browser.user_data_dir` the bot falls back to a workspace-local profile:
+
+- `--workspace-mode portable`: `<config dir>/.temp/browser-profile`
+- `--workspace-mode xdg`: `<platformdirs.user_cache_dir("kleinanzeigen-bot")>/browser-profile`, e.g. `~/.cache/kleinanzeigen-bot/browser-profile` on Linux
+
+If your session lives somewhere else — because another caller sets an absolute `user_data_dir`, or because `--config` resolves to a different directory — the run starts without those cookies and has to log in again.
+
+**Diagnosis:** local browser runs log the profile they use; sessions connected through `--remote-debugging-port` log the session URL instead:
+
+```bash
+# portable workspace: the default log sits next to the config file
+grep "Browser user data dir" kleinanzeigen_bot.log
+
+# otherwise point at the log of that run: pass --logfile when starting the bot, or look in the
+# workspace log (portable: <config dir>/<log_basename>.log, xdg: <XDG state dir>/<log_basename>.log)
+```
+
+If that path is not the profile holding your session, the run cannot reuse it.
+
+**Fix:** point every invocation at the same profile, and keep the session:
+
+```yaml
+browser:
+  user_data_dir: "/home/you/.local/share/kleinanzeigen-bot/browser-profile"
+  use_private_window: false  # the default true adds --incognito, which keeps no cookies between runs
+```
+
+Also check `browser.arguments`: a `--user-data-dir=...` argument wins over `browser.user_data_dir` (the bot logs `using the argument value`), so remove it or make both point to the same directory.
+
+**While the block page is shown:** do not keep retrying. Kleinanzeigen blocks the IP range temporarily and asks you to try again later, so repeated login attempts do not help — wait for the block to expire.
 
 ## Common Issues and Solutions
 
@@ -474,6 +557,16 @@ browser:
   suppress_unsupported_flag_warning: false
 ```
 
+#### Docker image: browser desktop
+
+Unless `DISPLAY` is passed in or `VNC_DISABLE=1` is set, the Docker image starts a KasmVNC desktop and runs the bot (and its Chromium) on it. See [Installation using Docker](../README.md#installation-using-docker) for the setup.
+
+- **Cannot open http://localhost:6080**: publish the port (`-p 127.0.0.1:6080:6080`). Bind it to `127.0.0.1` and use an SSH tunnel (`ssh -L 6080:localhost:6080 host`) instead of exposing it to the internet; the connection is plain HTTP.
+- **Forgot the password**: `cat <data dir>/.vnc-password` (generated passwords only), or set `VNC_PASSWORD` to choose your own (at least 6 characters).
+- **GPU**: the log line `Desktop rendering: ...` tells which mode is active. For hardware rendering pass `--device /dev/dri --group-add <render-gid>` (`getent group render`). `GPU_ACCELERATION=on` aborts if no usable render node exists, `off` forces software rendering. Without a GPU, Chromium renders WebGL with SwiftShader.
+- **Permission errors on `/mnt/data`**: the bot runs as the owner of the data directory (`user`, UID 1000, for a new empty one) and as root only if the data directory contains root-owned files from an older image (the log says so). With `docker run --user <uid>:<gid>` make sure that user can write the directory, e.g. `chown -R <uid>:<gid> <data dir>` with the same IDs as in `--user` (`1000:1000` is the built-in `user`).
+- **Sandbox**: Chromium keeps its sandbox when the container allows user namespaces and the bot does not run as root; otherwise it is started with `--no-sandbox` automatically.
+
 ## Configuration Examples
 
 ### Basic working configuration
@@ -566,6 +659,47 @@ pdm run app -v publish        # For source users
 curl http://localhost:9222/json/version
 ```
 
+## Manual login and SMS device verification
+
+Run `kleinanzeigen-bot login --config=/path/to/config.yaml` in an interactive terminal.
+The command opens a visible browser with the same profile as subsequent bot runs.
+It requires a persistent, visible session and stops with an error otherwise: set `browser.use_private_window: false`
+and remove `--headless`, `--incognito`, `--guest` and `--inprivate` from `browser.arguments`.
+Enter your credentials and complete any CAPTCHA, SMS request ("Code senden"), SMS code entry, or email verification in that browser.
+Then return to the terminal and press ENTER. The bot verifies the configured account and closes the browser to save the session.
+The command never fills credentials, sends SMS, downloads ads, or publishes ads.
+Your configured username must match the account you log into. Normal config validation still applies.
+
+Keep the profile directory persistent and use that same directory for later commands.
+Stop other bot/browser processes using it before starting; Chromium cannot share a profile between simultaneous processes.
+If connecting to an externally managed browser via remote debugging, ensure that browser uses a persistent profile and close it yourself when finished.
+
+### Docker
+
+The standard Docker image includes a browser desktop (see the README), so no extra image is needed.
+Stop scheduled bot runs first, mount the data directory containing your config and browser profile, and run `login` with an interactive terminal:
+
+```bash
+docker run --rm -it --shm-size=256m \
+  -p 127.0.0.1:6080:6080 \
+  -v /path/to/bot-data:/mnt/data \
+  ghcr.io/second-hand-friends/kleinanzeigen-bot:latest login
+```
+
+Keep the browser profile persistent and use the same data directory for later runs, for example:
+
+```yaml
+browser:
+  user_data_dir: /mnt/data/browser-profile
+  use_private_window: false
+```
+
+Open `http://localhost:6080`, sign in as `user` with the password from the container log (or `/mnt/data/.vnc-password`),
+and complete the login in the bot's Chromium. Then press ENTER in the container console. The container ends when the command completes.
+
+The container needs an interactive terminal (`-it`) to read ENTER; do not run it with an automatic restart policy.
+For a remote host, tunnel port 6080 over SSH or use an HTTPS reverse proxy; the desktop connection is not encrypted.
+
 ## Using an Existing Browser Window
 
 By default a new browser process will be launched. To reuse a manually launched browser window/process, follow these steps:
@@ -641,3 +775,13 @@ To avoid browser connection issues:
 1. **Keep browser updated** - Use the latest stable version
 1. **Check permissions** - Ensure proper file and folder permissions
 1. **Monitor system resources** - Ensure sufficient memory and disk space
+
+
+## SMS verification stages
+
+Device verification may first ask you to request a code ("Wir senden dir …", "Code senden"),
+then ask for an already sent code ("Wir haben dir gerade einen 6-stelligen Code …").
+Both stages require manual completion in the browser. The bot pauses for either stage;
+it does not click "Code senden" or read/submit SMS codes. Press ENTER in the terminal
+only after completing verification. For a server/container, use the Docker image's browser
+desktop (port 6080), a visible browser via X11 or the existing-browser setup above. A headless browser cannot display these controls.

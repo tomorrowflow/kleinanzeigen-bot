@@ -6,7 +6,7 @@
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -14,13 +14,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from kleinanzeigen_bot import LOG
+from kleinanzeigen_bot import LOG, publishing_submission
+from kleinanzeigen_bot.ad_loading import compute_images_hash
 from kleinanzeigen_bot.app import KleinanzeigenBot
+from kleinanzeigen_bot.category_picker import category_label_match_score
 from kleinanzeigen_bot.model.ad_model import Ad, AdUpdateStrategy
 from kleinanzeigen_bot.model.config_model import PublishingConfig
 from kleinanzeigen_bot.publishing_form import (
     _category_dialog_label_options,  # noqa: PLC2701
-    _category_label_match_score,  # noqa: PLC2701
     _click_category_dialog_level,  # noqa: PLC2701
     _select_button_combobox,  # noqa: PLC2701 - needed for coverage of React fiber selection
     _set_category_in_dialog,  # noqa: PLC2701
@@ -43,7 +44,7 @@ from kleinanzeigen_bot.publishing_form import (
     set_special_attributes,
     upload_images,
 )
-from kleinanzeigen_bot.utils.exceptions import CategoryResolutionError
+from kleinanzeigen_bot.utils.exceptions import AdFormValidationError, CategoryResolutionError, PageScriptError
 from kleinanzeigen_bot.utils.web_scraping_mixin import By, Element
 
 
@@ -70,16 +71,36 @@ class TestKleinanzeigenBotContactLocationHardening:
         """Reading city selection prefers the live input value over the selected option."""
         city_input = MagicMock(spec = Element)
         city_input.local_name = "input"
-        city_input.apply = AsyncMock(return_value = "Live City")
 
         with (
             patch.object(test_bot, "web_find", new_callable = AsyncMock, return_value = city_input),
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, return_value = "Live City"),
             patch.object(test_bot, "web_text", new_callable = AsyncMock) as web_text_mock,
         ):
             selected = await read_city_selection_text(test_bot)
 
         assert selected == "Live City"
         web_text_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_read_city_selection_text_ignores_failing_page_scripts(self, test_bot:KleinanzeigenBot) -> None:
+        """A page script that throws must not abort the lookup; the selected option is still used."""
+        city_input = MagicMock(spec = Element)
+        city_input.local_name = "input"
+
+        with (
+            patch.object(test_bot, "web_find", new_callable = AsyncMock, return_value = city_input),
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, side_effect = PageScriptError("Error: element is gone")),
+            patch.object(test_bot, "web_text", new_callable = AsyncMock, return_value = "Selected City"),
+        ):
+            assert await read_city_selection_text(test_bot) == "Selected City"
+
+        with (
+            patch.object(test_bot, "web_find", new_callable = AsyncMock, return_value = city_input),
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, side_effect = PageScriptError("Error: element is gone")),
+            patch.object(test_bot, "web_text", new_callable = AsyncMock, side_effect = TimeoutError("missing")),
+        ):
+            assert await read_city_selection_text(test_bot) is None
 
     @pytest.mark.asyncio
     async def test_read_city_selection_text_uses_selected_option_text(self, test_bot:KleinanzeigenBot) -> None:
@@ -89,23 +110,24 @@ class TestKleinanzeigenBotContactLocationHardening:
 
         with (
             patch.object(test_bot, "web_find", new_callable = AsyncMock, return_value = city_button),
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock) as web_apply_mock,
             patch.object(test_bot, "web_text", new_callable = AsyncMock, return_value = "Selected City") as web_text_mock,
         ):
             selected = await read_city_selection_text(test_bot)
 
         assert selected == "Selected City"
         web_text_mock.assert_awaited_once()
-        city_button.apply.assert_not_called()
+        web_apply_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_read_city_selection_text_falls_back_to_element_text(self, test_bot:KleinanzeigenBot) -> None:
         """Reading city selection falls back to element text when no input or option is found."""
         city_button = MagicMock(spec = Element)
         city_button.local_name = "button"
-        city_button.apply = AsyncMock(return_value = "Button City")
 
         with (
             patch.object(test_bot, "web_find", new_callable = AsyncMock, return_value = city_button),
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, return_value = "Button City"),
             patch.object(test_bot, "web_text", new_callable = AsyncMock, side_effect = TimeoutError("missing selected option")),
         ):
             selected = await read_city_selection_text(test_bot)
@@ -349,18 +371,76 @@ class TestKleinanzeigenBotContactLocationHardening:
 
     @pytest.mark.asyncio
     async def test_set_contact_location_accepts_readonly_input_with_zip_derived_value(self, test_bot:KleinanzeigenBot) -> None:
-        """When ad-city is a readonly <input> with a non-empty prefilled value (zip-derived), accept it."""
+        """When ad-city is a readonly <input> whose value already matches the target, accept it."""
         city_input = MagicMock(spec = Element)
         city_input.local_name = "input"
         city_input.attrs = {"readonly": "", "value": "Metroville - Riverside"}
 
+        async def web_await_immediate(condition:Callable[..., Awaitable[bool] | bool], **_:Any) -> Any:
+            result = condition()
+            return await result if asyncio.iscoroutine(result) else result
+
         with (
             patch("kleinanzeigen_bot.publishing_form.read_city_selection_text", new_callable = AsyncMock, return_value = "Metroville - Riverside"),
             patch.object(test_bot, "web_find", new_callable = AsyncMock, return_value = city_input),
+            patch.object(test_bot, "web_await", new_callable = AsyncMock, side_effect = web_await_immediate),
             patch("kleinanzeigen_bot.publishing_form.select_city_combobox_option", new_callable = AsyncMock) as combobox_mock,
         ):
             await set_contact_location(test_bot, "Metroville")
             combobox_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_set_contact_location_readonly_input_waits_out_stale_zip_derived_value(self, test_bot:KleinanzeigenBot) -> None:
+        """A readonly ad-city input can transiently show a stale value left over from a previously
+        published ad in the same browser tab before the async zip->city derivation catches up.
+        set_contact_location must wait for it to converge on the target rather than accepting the
+        stale value at face value (regression test for the silent-wrong-location bug)."""
+        city_input = MagicMock(spec = Element)
+        city_input.local_name = "input"
+        city_input.attrs = {"readonly": "", "value": "Rivertown"}
+
+        # First call = initial early-return check (stale); remaining calls come from inside the
+        # convergence condition, simulating the value settling to the target after 2 polls.
+        city_texts = AsyncMock(side_effect = ["Rivertown", "Rivertown", "Metroville - Riverside"])
+
+        async def web_await_polling(condition:Callable[..., Awaitable[bool] | bool], **_:Any) -> Any:
+            for _attempt in range(5):
+                result = condition()
+                value = await result if asyncio.iscoroutine(result) else result
+                if value:
+                    return value
+            raise TimeoutError("Condition not met")
+
+        with (
+            patch("kleinanzeigen_bot.publishing_form.read_city_selection_text", city_texts),
+            patch.object(test_bot, "web_find", new_callable = AsyncMock, return_value = city_input),
+            patch.object(test_bot, "web_await", new_callable = AsyncMock, side_effect = web_await_polling),
+            patch("kleinanzeigen_bot.publishing_form.select_city_combobox_option", new_callable = AsyncMock) as combobox_mock,
+        ):
+            await set_contact_location(test_bot, "Metroville")
+            combobox_mock.assert_not_called()
+        assert city_texts.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_set_contact_location_raises_when_readonly_input_never_converges(self, test_bot:KleinanzeigenBot) -> None:
+        """If the zip-derived readonly city never converges on the target, fail loudly instead of
+        silently publishing under the wrong location."""
+        city_input = MagicMock(spec = Element)
+        city_input.local_name = "input"
+        city_input.attrs = {"readonly": "", "value": "Rivertown"}
+
+        async def web_await_never_converges(condition:Callable[..., Awaitable[bool] | bool], **_:Any) -> Any:
+            result = condition()
+            await result if asyncio.iscoroutine(result) else result
+            raise TimeoutError("Condition not met")
+
+        with (
+            patch("kleinanzeigen_bot.publishing_form.read_city_selection_text", new_callable = AsyncMock, return_value = "Rivertown"),
+            patch.object(test_bot, "web_find", new_callable = AsyncMock, return_value = city_input),
+            patch.object(test_bot, "web_await", new_callable = AsyncMock, side_effect = web_await_never_converges),
+            pytest.raises(TimeoutError, match = "did not converge to expected location"),
+        ):
+            await set_contact_location(test_bot, "Metroville")
 
     # ------------------------------------------------------------------
     # read_city_selection_text: edge-case branches
@@ -377,10 +457,10 @@ class TestKleinanzeigenBotContactLocationHardening:
         """When selected-option and textContent both fail, fall back to web_text(By.ID, 'ad-city')."""
         city_button = MagicMock(spec = Element)
         city_button.local_name = "button"
-        city_button.apply = AsyncMock(return_value = "")  # empty textContent
 
         with (
             patch.object(test_bot, "web_find", new_callable = AsyncMock, return_value = city_button),
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, return_value = ""),
             patch.object(test_bot, "web_text", new_callable = AsyncMock, side_effect = [
                 TimeoutError("no selected option"),
                 "Fallback City",
@@ -395,10 +475,10 @@ class TestKleinanzeigenBotContactLocationHardening:
         """When every lookup strategy fails, return None."""
         city_button = MagicMock(spec = Element)
         city_button.local_name = "button"
-        city_button.apply = AsyncMock(return_value = "")  # empty textContent
 
         with (
             patch.object(test_bot, "web_find", new_callable = AsyncMock, return_value = city_button),
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, return_value = ""),
             patch.object(test_bot, "web_text", new_callable = AsyncMock, side_effect = [
                 TimeoutError("no selected option"),
                 TimeoutError("ad-city also missing"),
@@ -416,10 +496,10 @@ class TestKleinanzeigenBotContactLocationHardening:
         """Input element with empty apply value, then both web_text calls time out — return None."""
         city_input = MagicMock(spec = Element)
         city_input.local_name = "input"
-        city_input.apply = AsyncMock(return_value = "   ")  # blank after trim
 
         with (
             patch.object(test_bot, "web_find", new_callable = AsyncMock, return_value = city_input),
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, return_value = "   "),
             patch.object(test_bot, "web_text", new_callable = AsyncMock, side_effect = [
                 TimeoutError("no selected option"),
                 TimeoutError("ad-city missing"),
@@ -552,10 +632,11 @@ class TestCategoryProbeBehavior:
     """Tests for category marker probing without retry backoff."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("category", ["Haus & Garten > Möbel & Wohnen > Regale", "unknown"])
+    @pytest.mark.parametrize("category", ["Haus & Garten > Möbel & Wohnen > Regale", "unknown", "/"])
     async def test_unknown_category_alias_fails_before_browser_navigation(self, test_bot:KleinanzeigenBot, category:str) -> None:
         """Unresolved aliases fail without retrying a nonexistent DOM ID."""
         with (
+            patch("kleinanzeigen_bot.category_picker.resolve_category_text", new_callable = AsyncMock, return_value = None),
             patch.object(test_bot, "web_click", new_callable = AsyncMock) as click,
             patch.object(test_bot, "web_open", new_callable = AsyncMock) as open_page,
             pytest.raises(CategoryResolutionError) as raised,
@@ -566,11 +647,62 @@ class TestCategoryProbeBehavior:
         click.assert_not_awaited()
         open_page.assert_not_awaited()
 
+    async def _selected_category(self, test_bot:KleinanzeigenBot, resolver:AsyncMock, category:str) -> str:
+        """Run ``set_category`` up to the dialog and return the category path handed to the selection."""
+        link = MagicMock()
+        link.click = AsyncMock()
+        with (
+            patch("kleinanzeigen_bot.category_picker.resolve_category_text", resolver),
+            patch.object(test_bot, "web_click", new_callable = AsyncMock),
+            patch.object(test_bot, "page_layout_summary", new_callable = AsyncMock, return_value = ""),
+            patch.object(test_bot, "web_probe", new_callable = AsyncMock, return_value = link),
+            patch.object(test_bot, "extract_visible_text", new_callable = AsyncMock, return_value = ""),
+            patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
+            patch("kleinanzeigen_bot.publishing_form._probe_category_dialog", new_callable = AsyncMock, return_value = "dialog"),
+            patch("kleinanzeigen_bot.publishing_form._set_category_in_dialog", new_callable = AsyncMock) as select,
+        ):
+            await set_category(test_bot, category = category, ad_file = "ad.yaml")
+        select.assert_awaited_once()
+        return str(select.await_args_list[0].kwargs["category"])
+
+    @pytest.mark.asyncio
+    async def test_text_category_is_resolved_from_the_site_before_selecting(self, test_bot:KleinanzeigenBot) -> None:
+        """#1388: a path written as names becomes an ID path, without a categories.yaml entry."""
+        resolver = AsyncMock(return_value = "161/173/sonstige")
+        assert await self._selected_category(test_bot, resolver, "Elektronik > Smartphones > Andere Marke") == "161/173/sonstige"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("lookup", [
+        pytest.param(None, id = "no-site-data"),
+        pytest.param(CategoryResolutionError("Offered values: Smartphones, Videospiele"), id = "unknown-name"),
+    ])
+    async def test_text_category_falls_back_to_the_parent_alias(
+        self, test_bot:KleinanzeigenBot, lookup:Any, caplog:pytest.LogCaptureFixture,
+    ) -> None:
+        test_bot.categories = {"Garten": "123"}
+        resolver = AsyncMock(side_effect = lookup) if isinstance(lookup, Exception) else AsyncMock(return_value = lookup)
+        with caplog.at_level(logging.WARNING):
+            assert await self._selected_category(test_bot, resolver, "Garten > Blumen") == "123"
+        assert "Using category [Garten] with ID [123]" in caplog.text
+        assert ("Offered values: Smartphones, Videospiele" in caplog.text) is isinstance(lookup, Exception)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("category", ["Elektronik > Dreamcast", "Handy_Apple"])  # unknown name, removed deprecated alias
+    async def test_text_category_without_parent_alias_reports_the_offered_values(self, test_bot:KleinanzeigenBot, category:str) -> None:
+        with (
+            patch(
+                "kleinanzeigen_bot.category_picker.resolve_category_text",
+                new_callable = AsyncMock,
+                side_effect = CategoryResolutionError("Offered values: Smartphones, Videospiele"),
+            ),
+            pytest.raises(CategoryResolutionError, match = "Offered values"),
+        ):
+            await set_category(test_bot, category = category, ad_file = "ad.yaml")
+
     @pytest.mark.asyncio
     async def test_set_category_uses_probe_for_auto_selected_marker(self, test_bot:KleinanzeigenBot) -> None:
         """In _set_category, category marker lookup should go through web_probe."""
         category_marker = MagicMock()
-        category_marker.apply = AsyncMock(return_value = "Auto Category")
 
         async def probe(selector_type:Any, selector_value:str, **_kwargs:Any) -> Any:
             if selector_value == "ad-category-path":
@@ -579,6 +711,7 @@ class TestCategoryProbeBehavior:
 
         with (
             patch.object(test_bot, "web_probe", new_callable = AsyncMock, side_effect = probe) as mock_probe,
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, return_value = "Auto Category"),
             patch.object(test_bot, "web_click", new_callable = AsyncMock),
             patch.object(test_bot, "web_find", new_callable = AsyncMock),
             patch.object(test_bot, "web_open", new_callable = AsyncMock),
@@ -589,11 +722,19 @@ class TestCategoryProbeBehavior:
         mock_probe.assert_any_await(By.ID, "ad-category-path")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("category", ["80/87", "161/172/cd_player"])
-    async def test_set_category_selects_path_without_reloading_form(self, test_bot:KleinanzeigenBot, category:str) -> None:
+    @pytest.mark.parametrize(
+        ("category", "segments"),
+        [
+            ("80/87", ["80", "87"]),
+            ("161/172/cd_player", ["161", "172", "cd_player"]),
+            # stray slashes must not produce an empty "cat_" ID (#1314)
+            ("161/176/", ["161", "176"]),
+            ("/80//87", ["80", "87"]),
+        ],
+    )
+    async def test_set_category_selects_path_without_reloading_form(self, test_bot:KleinanzeigenBot, category:str, segments:list[str]) -> None:
         """Category selection retains the edit session and selects every path level."""
         selected:list[str] = []
-        segments = category.split("/")
         category_link = MagicMock()
         category_link.click = AsyncMock()
         continue_button = MagicMock()
@@ -674,9 +815,7 @@ class TestCategorySuggestionPicker:
     def _picker_probe_factory(picker_present:bool) -> Callable[..., Any]:
         async def probe(selector_type:Any, selector_value:str, **_kwargs:Any) -> Any:
             if selector_value == "ad-category-path":
-                marker = MagicMock()
-                marker.apply = AsyncMock(return_value = "")
-                return marker
+                return MagicMock()
             if selector_value == "ad-category-picker":
                 return MagicMock() if picker_present else None
             return None
@@ -873,12 +1012,103 @@ class TestRedesignedCategoryDialog:
         assert "Andere Baby- & Kinderkleidung" in _category_dialog_label_options("17/22/sonstiges", categories)[2]
 
     def test_category_dialog_does_not_guess_shortened_leaf_label(self) -> None:
-        assert _category_label_match_score("Pullover", "Pullover & Strickjacken") == 0
-        assert _category_label_match_score("Hosen, Jeans & Shorts", "Hosen & Jeans") == 2
+        assert category_label_match_score("Pullover", "Pullover & Strickjacken") == 0
+        assert category_label_match_score("Hosen, Jeans & Shorts", "Hosen & Jeans") == 2
         categories = {"Familie, Kind & Baby > Baby- & Kinderkleidung > Pullover & Strickjacken": "17/22/pullover_strickjacken"}
         assert _category_dialog_label_options(
             "17/22/pullover_strickjacken", categories, product_title = "Pagene Young Kinder-Strickjacke"
         )[2] == ["Pullover & Strickjacken", "Strickjacken"]
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_category_dialog_reads_label_without_sr_only_suffix(self, test_bot:KleinanzeigenBot) -> None:
+        """#1384: the selection text of a choice only holds the sr-only suffix; the label comes from the page script."""
+        button = MagicMock()
+        button.click = AsyncMock()
+
+        with (
+            patch.object(test_bot, "web_find_all", new_callable = AsyncMock, return_value = [button]),
+            patch.object(test_bot, "extract_visible_text", new_callable = AsyncMock, return_value = ", öffnet Unterkategorien"),
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, return_value = "Auto, Rad & Boot"),
+        ):
+            label = await _click_category_dialog_level(test_bot, "dialog[open]", "210/1", 0, ["Auto, Rad & Boot"])
+
+        assert label == "Auto, Rad & Boot"
+        button.click.assert_awaited_once()
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_category_dialog_uses_only_site_labels_when_available(self, test_bot:KleinanzeigenBot) -> None:
+        test_bot.categories = {
+            "Elektronik": "161",
+            "Elektronik > Videospiele": "161/227",
+            "Elektronik > Videospiele > PlayStation Spiele": "161/227/playstation",
+        }
+        seen:list[list[str]] = []
+
+        async def click_level(_web:Any, _selector:str, _category:str, _depth:int, candidates:list[str]) -> str:
+            seen.append(candidates)
+            return candidates[0]
+
+        with (
+            patch("kleinanzeigen_bot.category_picker.category_picker_labels", new_callable = AsyncMock, return_value = {2: "PlayStation"}),
+            patch("kleinanzeigen_bot.category_picker.dependent_picker_options", new_callable = AsyncMock, return_value = []),
+            patch("kleinanzeigen_bot.publishing_form._click_category_dialog_level", side_effect = click_level),
+            patch.object(test_bot, "web_find_all", new_callable = AsyncMock, side_effect = TimeoutError("stop here")),
+            pytest.raises(CategoryResolutionError),
+        ):
+            await _set_category_in_dialog(test_bot, category = "161/227/playstation", dialog_selector = "dialog[open]")
+
+        assert seen[2] == ["PlayStation"]
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("site_labels", "expected"), [
+        pytest.param({1: "Smartphones"}, ["Smartphones"], id = "site-label-wins-over-stale-yaml-name"),
+        pytest.param({}, ["Handy & Telefon"], id = "yaml-label-without-site-data"),
+    ])
+    async def test_category_dialog_uses_yaml_labels_only_without_site_labels(
+        self, test_bot:KleinanzeigenBot, site_labels:dict[int, str], expected:list[str],
+    ) -> None:
+        test_bot.categories = {"Elektronik": "161", "Elektronik > Handy & Telefon": "161/173"}
+        seen:list[list[str]] = []
+
+        async def click_level(_web:Any, _selector:str, _category:str, _depth:int, candidates:list[str]) -> str:
+            seen.append(candidates)
+            return candidates[0]
+
+        with (
+            patch("kleinanzeigen_bot.category_picker.category_picker_labels", new_callable = AsyncMock, return_value = site_labels),
+            patch("kleinanzeigen_bot.category_picker.dependent_picker_options", new_callable = AsyncMock, return_value = []),
+            patch("kleinanzeigen_bot.publishing_form._click_category_dialog_level", side_effect = click_level),
+            patch.object(test_bot, "web_find_all", new_callable = AsyncMock, side_effect = TimeoutError("stop here")),
+            pytest.raises(CategoryResolutionError),
+        ):
+            await _set_category_in_dialog(test_bot, category = "161/173", dialog_selector = "dialog[open]")
+
+        assert seen[1] == expected
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_category_dialog_names_values_when_site_asks_for_one_more_level(self, test_bot:KleinanzeigenBot) -> None:
+        """#1388: a console now opens a further level; the apply button stays disabled until it is chosen."""
+        test_bot.categories = {"Elektronik": "161", "Elektronik > Videospiele": "161/227"}
+
+        async def click_level(_web:Any, _selector:str, _category:str, _depth:int, candidates:list[str]) -> str:
+            return candidates[0]
+
+        with (
+            patch("kleinanzeigen_bot.category_picker.category_picker_labels", new_callable = AsyncMock, return_value = {2: "PlayStation"}),
+            patch(
+                "kleinanzeigen_bot.category_picker.dependent_picker_options",
+                new_callable = AsyncMock,
+                return_value = [("playstation_5", "PlayStation 5"), ("playstation_4", "PlayStation 4")],
+            ),
+            patch("kleinanzeigen_bot.publishing_form._click_category_dialog_level", side_effect = click_level),
+            patch.object(test_bot, "web_find_all", new_callable = AsyncMock, return_value = []),
+            pytest.raises(CategoryResolutionError, match = "playstation_5, playstation_4"),
+        ):
+            await _set_category_in_dialog(test_bot, category = "161/227/playstation", dialog_selector = "dialog[open]")
 
     @pytest.mark.unit
     @pytest.mark.asyncio
@@ -895,6 +1125,7 @@ class TestRedesignedCategoryDialog:
         with (
             patch.object(test_bot, "web_find_all", new_callable = AsyncMock, return_value = buttons),
             patch.object(test_bot, "extract_visible_text", new_callable = AsyncMock, side_effect = visible_text),
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, return_value = ""),
             pytest.raises(CategoryResolutionError, match = "no unique match"),
         ):
             await _click_category_dialog_level(
@@ -907,36 +1138,6 @@ class TestRedesignedCategoryDialog:
 
         buttons[0].click.assert_not_awaited()
         buttons[1].click.assert_not_awaited()
-
-    @pytest.mark.unit
-    @pytest.mark.asyncio
-    async def test_category_dialog_resolves_generic_leaf_to_weiteres_label(self, test_bot:KleinanzeigenBot) -> None:
-        """'161/225/sonstiges' has no leaf name in categories.yaml; the dialog calls it 'Weiteres PC-Zubehör'."""
-        categories = {
-            "Elektronik > PC-Zubehör & Software": "161/225/sonstiges",
-            "Elektronik > PC-Zubehör & Software > Software": "161/225/software",
-        }
-        leaf_candidates = _category_dialog_label_options("161/225/sonstiges", categories)[2]
-        labels = ["Drucker & Scanner", "Grafikkarten", "Software", "Tastatur & Maus", "Weiteres PC-Zubehör"]
-        buttons = []
-        for label in labels:
-            button = MagicMock()
-            button.click = AsyncMock()
-            button.visible_text = label
-            buttons.append(button)
-
-        async def visible_text(button:Element) -> str:
-            return str(button.visible_text)
-
-        with (
-            patch.object(test_bot, "web_find_all", new_callable = AsyncMock, return_value = buttons),
-            patch.object(test_bot, "extract_visible_text", new_callable = AsyncMock, side_effect = visible_text),
-            patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
-        ):
-            selected = await _click_category_dialog_level(test_bot, "dialog[open]", "161/225/sonstiges", 2, leaf_candidates)
-
-        assert selected == "Weiteres PC-Zubehör"
-        assert [b.visible_text for b in buttons if b.click.await_count] == ["Weiteres PC-Zubehör"]
 
     @pytest.mark.unit
     @pytest.mark.asyncio
@@ -962,7 +1163,10 @@ class TestRedesignedCategoryDialog:
         with (
             patch.object(test_bot, "web_find_all", new_callable = AsyncMock, side_effect = find_all),
             patch.object(test_bot, "extract_visible_text", new_callable = AsyncMock, side_effect = visible_text),
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, return_value = ""),
             patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
+            patch("kleinanzeigen_bot.category_picker.category_picker_labels", new_callable = AsyncMock, return_value = {}),
+            patch("kleinanzeigen_bot.category_picker.dependent_picker_options", new_callable = AsyncMock, return_value = []),
             pytest.raises(CategoryResolutionError, match = "did not select the requested leaf"),
         ):
             await _set_category_in_dialog(test_bot, category = "17", dialog_selector = "dialog[open]")
@@ -1059,7 +1263,10 @@ class TestRedesignedCategoryDialog:
             patch.object(test_bot, "web_probe", new_callable = AsyncMock, side_effect = probe),
             patch.object(test_bot, "web_find_all", new_callable = AsyncMock, side_effect = find_all),
             patch.object(test_bot, "extract_visible_text", new_callable = AsyncMock, side_effect = visible_text),
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, return_value = ""),
+            patch.object(test_bot, "web_execute", new_callable = AsyncMock, return_value = None),
             patch.object(test_bot, "web_click", new_callable = AsyncMock),
+            patch.object(test_bot, "page_layout_summary", new_callable = AsyncMock, return_value = ""),
             patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
             patch.object(test_bot, "web_find", new_callable = AsyncMock) as mock_find,
         ):
@@ -1095,7 +1302,7 @@ class TestImageUploadProcessedMarkerFallback:
         file_input:MagicMock,
         find_all_side_effect:Callable[..., Awaitable[list[MagicMock]]],
         await_side_effect:Callable[..., Awaitable[Any]],
-    ) -> Iterator[None]:
+    ) -> Generator[None, None, None]:
         async def find_all_once_side_effect(selector_type:By, selector_value:str, *_:Any, **__:Any) -> list[MagicMock]:
             return await find_all_side_effect(selector_type, selector_value, **__)
 
@@ -1197,13 +1404,49 @@ class TestImageUploadProcessedMarkerFallback:
         assert mock_find.await_count >= 2
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("baseline_count", "post_count", "expected_found"),
-        [
-            pytest.param(2, 2, 0, id = "stale-only-markers"),
-            pytest.param(0, 1, 1, id = "one-new-marker"),
-        ],
-    )
+    async def test_fill_image_section_unverifiable_removal_does_not_cause_false_zero_delta(
+        self,
+        test_bot:KleinanzeigenBot,
+        base_ad_config:dict[str, Any],
+        tmp_path:Path,
+    ) -> None:
+        """Issue #1418: removal clicks that leave the old markers must not make uploads invisible."""
+        image_path = tmp_path / "img.jpg"
+        image_path.write_bytes(b"\xff\xd8\xff")
+        ad_cfg = Ad.model_validate(base_ad_config | {"images": [str(image_path)]})
+        probe_call_count = 0
+
+        async def probe_side_effect(selector_type:By, selector_value:str, **_:Any) -> Element | None:
+            nonlocal probe_call_count
+            if selector_type == By.CSS_SELECTOR and selector_value == "button[aria-label='Bild entfernen']":
+                probe_call_count += 1
+                remove_btn = MagicMock()
+                remove_btn.click = AsyncMock()
+                return remove_btn if probe_call_count == 1 else None
+            return None
+
+        async def find_all_side_effect(selector_type:By, selector_value:str, *_:Any, **__:Any) -> list[MagicMock]:
+            if selector_type == By.CSS_SELECTOR and selector_value == "input[name^='adImages'][name$='.url']":
+                # The remove click succeeds, but the populated marker survives it.
+                return [self._build_marker("https://img.example/survivor.jpg")]
+            return []
+
+        with (
+            patch.object(test_bot, "web_probe", new_callable = AsyncMock, side_effect = probe_side_effect) as probe_mock,
+            patch.object(test_bot, "_web_find_all_once", new_callable = AsyncMock, side_effect = find_all_side_effect),
+            patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
+            patch("kleinanzeigen_bot.publishing_form.upload_images", new_callable = AsyncMock) as mock_upload,
+        ):
+            await fill_image_section(test_bot, ad_cfg, mode = AdUpdateStrategy.REPLACE)
+
+        mock_upload.assert_awaited_once_with(test_bot, ad_cfg)
+        assert probe_mock.await_count == 1, "a surviving marker must not trigger more remove attempts"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("baseline_count", "post_count", "expected_found"), [
+        pytest.param(2, 2, 0, id = "stale-baseline-hides-uploads"),
+        pytest.param(0, 1, 1, id = "one-new-marker"),
+    ])
     async def test_upload_images_timeout_reports_processed_count(
         self,
         test_bot:KleinanzeigenBot,
@@ -1213,7 +1456,7 @@ class TestImageUploadProcessedMarkerFallback:
         post_count:int,
         expected_found:int,
     ) -> None:
-        """Upload timeout should report the correct processed-marker count based on baseline vs post-upload markers."""
+        """Upload timeout should report the processed-upload count and the currently populated markers."""
         ad_cfg, image_a, image_b = self._build_two_image_ad(base_ad_config, tmp_path)
 
         file_input = MagicMock()
@@ -1234,7 +1477,11 @@ class TestImageUploadProcessedMarkerFallback:
             raise TimeoutError("Image upload timeout exceeded")
 
         with (
-            pytest.raises(TimeoutError, match = rf"Expected 2, found {expected_found} processed"),
+            pytest.raises(
+                TimeoutError,
+                match = rf"Expected 2, found {expected_found} processed.*"
+                rf"The form currently shows {post_count} populated image marker\(s\)",
+            ),
             self._mock_upload_dependencies(test_bot, file_input, find_all_side_effect, await_timeout),
         ):
             await upload_images(test_bot, ad_cfg)
@@ -1243,23 +1490,23 @@ class TestImageUploadProcessedMarkerFallback:
         file_input.send_file.assert_any_await(image_b)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("baseline_count", "post_count"),
-        [
-            pytest.param(0, 2, id = "no_baseline"),
-            pytest.param(1, 3, id = "one_stale_plus_two_new"),
-            pytest.param(2, 4, id = "two_stale_plus_two_new"),
-        ],
-    )
+    @pytest.mark.parametrize(("baseline_count", "post_count", "expect_success", "expected_found"), [
+        pytest.param(0, 2, True, 2, id = "no_baseline"),
+        pytest.param(1, 3, True, 2, id = "one_stale_plus_two_new"),
+        pytest.param(2, 4, True, 2, id = "two_stale_plus_two_new"),
+        pytest.param(1, 1, False, 0, id = "reused_single_slot_stays_incomplete"),
+    ])
     async def test_upload_images_marker_delta_determines_completion(
         self,
         test_bot:KleinanzeigenBot,
         base_ad_config:dict[str, Any],
-        tmp_path:Path,
+        tmp_path:Path, *,
         baseline_count:int,
         post_count:int,
+        expect_success:bool,
+        expected_found:int,
     ) -> None:
-        """Completion should succeed when marker delta reaches expected count."""
+        """Completion needs as many markers as this upload produced; surviving leftovers never count."""
         ad_cfg, image_a, image_b = self._build_two_image_ad(base_ad_config, tmp_path)
 
         file_input = MagicMock()
@@ -1281,7 +1528,11 @@ class TestImageUploadProcessedMarkerFallback:
             raise TimeoutError("condition did not pass")
 
         with self._mock_upload_dependencies(test_bot, file_input, find_all_side_effect, await_side_effect):
-            await upload_images(test_bot, ad_cfg)
+            if expect_success:
+                await upload_images(test_bot, ad_cfg)
+            else:
+                with pytest.raises(TimeoutError, match = rf"Expected 2, found {expected_found} processed"):
+                    await upload_images(test_bot, ad_cfg)
 
         file_input.send_file.assert_any_await(image_a)
         file_input.send_file.assert_any_await(image_b)
@@ -1360,11 +1611,150 @@ class TestImageUploadProcessedMarkerFallback:
             patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
             patch("kleinanzeigen_bot.publishing_form.upload_images", new_callable = AsyncMock, side_effect = upload_side_effect) as mock_upload,
         ):
-            await fill_image_section(test_bot, ad_cfg)
+            await fill_image_section(test_bot, ad_cfg, mode = AdUpdateStrategy.REPLACE)
 
         assert sum(button.click.await_count for button in remove_buttons) == 3
         mock_upload.assert_awaited_once_with(test_bot, ad_cfg)
         assert event_log == ["remove-1", "remove-2", "remove-3", "upload"]
+
+
+class TestFillImageSectionKeepsUnchangedImages:
+    """Tests for keeping already uploaded images when an update did not change them."""
+
+    REMOVE_BUTTON:str = "button[aria-label='Bild entfernen']"
+    MARKER:str = "input[name^='adImages'][name$='.url']"
+
+    @staticmethod
+    def _build_ad(base_ad_config:dict[str, Any], tmp_path:Path, *, scenario:str = "unchanged") -> Ad:
+        """Build a two-image ad whose stored fingerprint matches its files, then apply *scenario*."""
+        images = []
+        for name in ("img_a.jpg", "img_b.jpg"):
+            image = tmp_path / name
+            image.write_bytes(name.encode())
+            images.append(str(image))
+        ad_cfg = Ad.model_validate(base_ad_config | {"id": 12345, "images": images})
+        ad_cfg.images_hash = compute_images_hash(images)
+        if scenario == "missing_hash":
+            ad_cfg.images_hash = None
+        elif scenario == "changed_content":
+            Path(images[1]).write_bytes(b"edited")
+        elif scenario == "reordered":
+            ad_cfg.images = list(reversed(images))
+        return ad_cfg
+
+    @contextmanager
+    def _mock_form(self, test_bot:KleinanzeigenBot, *, online_count:int) -> Generator[tuple[list[MagicMock], AsyncMock], None, None]:
+        """Simulate an edit form with *online_count* uploaded images; yield remove buttons and the upload mock."""
+        remove_buttons:list[MagicMock] = []
+        remaining = online_count
+
+        async def probe_side_effect(selector_type:By, selector_value:str, **_:Any) -> Element | None:
+            nonlocal remaining
+            if selector_type == By.CSS_SELECTOR and selector_value == self.REMOVE_BUTTON and remaining > 0:
+                remaining -= 1
+                remove_btn = MagicMock()
+                remove_btn.click = AsyncMock()
+                remove_buttons.append(remove_btn)
+                return remove_btn
+            return None
+
+        async def find_all_side_effect(selector_type:By, selector_value:str, *_:Any, **__:Any) -> list[MagicMock]:
+            if selector_type == By.CSS_SELECTOR and selector_value == self.MARKER:
+                markers = []
+                for index in range(online_count):
+                    marker = MagicMock()
+                    marker.attrs.value = f"https://img.example/{index}.jpg"
+                    markers.append(marker)
+                return markers
+            return []
+
+        with (
+            patch.object(test_bot, "web_probe", new_callable = AsyncMock, side_effect = probe_side_effect),
+            patch.object(test_bot, "_web_find_all_once", new_callable = AsyncMock, side_effect = find_all_side_effect),
+            patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
+            patch("kleinanzeigen_bot.publishing_form.upload_images", new_callable = AsyncMock) as mock_upload,
+        ):
+            yield remove_buttons, mock_upload
+
+    @pytest.mark.asyncio
+    async def test_modify_keeps_unchanged_images(
+        self,
+        test_bot:KleinanzeigenBot,
+        base_ad_config:dict[str, Any],
+        tmp_path:Path,
+        caplog:pytest.LogCaptureFixture,
+    ) -> None:
+        """Matching fingerprint and image count: nothing is removed or uploaded."""
+        ad_cfg = self._build_ad(base_ad_config, tmp_path)
+
+        with caplog.at_level(logging.INFO), self._mock_form(test_bot, online_count = 2) as (remove_buttons, mock_upload):
+            await fill_image_section(test_bot, ad_cfg, mode = AdUpdateStrategy.MODIFY)
+
+        assert remove_buttons == []
+        mock_upload.assert_not_awaited()
+        assert "images unchanged since the last publish/update, keeping 2 image(s) already online" in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "case",
+        [
+            pytest.param(("missing_hash", 2, "no image fingerprint from a previous publish/update"), id = "missing_fingerprint"),
+            pytest.param(("changed_content", 2, "images changed since the last publish/update"), id = "changed_content"),
+            pytest.param(("reordered", 2, "images changed since the last publish/update"), id = "reordered"),
+            pytest.param(("unchanged", 1, "edit form shows 1 image(s) but 2 are configured"), id = "fewer_online"),
+            pytest.param(("unchanged", 3, "edit form shows 3 image(s) but 2 are configured"), id = "more_online"),
+        ],
+    )
+    async def test_modify_reuploads_when_images_changed_or_unknown(
+        self,
+        test_bot:KleinanzeigenBot,
+        base_ad_config:dict[str, Any],
+        tmp_path:Path,
+        caplog:pytest.LogCaptureFixture,
+        case:tuple[str, int, str],
+    ) -> None:
+        """Without a matching fingerprint and count, all online images are removed and re-uploaded."""
+        scenario, online_count, expected_log = case
+        ad_cfg = self._build_ad(base_ad_config, tmp_path, scenario = scenario)
+
+        with caplog.at_level(logging.INFO), self._mock_form(test_bot, online_count = online_count) as (remove_buttons, mock_upload):
+            await fill_image_section(test_bot, ad_cfg, mode = AdUpdateStrategy.MODIFY)
+
+        assert len(remove_buttons) == online_count
+        assert all(button.click.await_count == 1 for button in remove_buttons)
+        mock_upload.assert_awaited_once_with(test_bot, ad_cfg)
+        assert expected_log in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_replace_always_reuploads_even_with_matching_fingerprint(
+        self,
+        test_bot:KleinanzeigenBot,
+        base_ad_config:dict[str, Any],
+        tmp_path:Path,
+    ) -> None:
+        """REPLACE (publish) keeps the clean-slate behaviour regardless of the stored fingerprint."""
+        ad_cfg = self._build_ad(base_ad_config, tmp_path)
+
+        with self._mock_form(test_bot, online_count = 2) as (remove_buttons, mock_upload):
+            await fill_image_section(test_bot, ad_cfg, mode = AdUpdateStrategy.REPLACE)
+
+        assert len(remove_buttons) == 2
+        mock_upload.assert_awaited_once_with(test_bot, ad_cfg)
+
+    @pytest.mark.asyncio
+    async def test_modify_without_configured_images_removes_online_images(
+        self,
+        test_bot:KleinanzeigenBot,
+        base_ad_config:dict[str, Any],
+    ) -> None:
+        """An update to an ad without images still clears images that are online."""
+        ad_cfg = Ad.model_validate(base_ad_config | {"id": 12345, "images": [], "images_hash": "stale"})
+
+        with self._mock_form(test_bot, online_count = 2) as (remove_buttons, mock_upload):
+            await fill_image_section(test_bot, ad_cfg, mode = AdUpdateStrategy.MODIFY)
+
+        assert len(remove_buttons) == 2
+        mock_upload.assert_awaited_once_with(test_bot, ad_cfg)
 
 
 class TestPricingFields:
@@ -2086,6 +2476,75 @@ class TestShippingOptionsDialog:
         options_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_category_without_shipping_fieldset_fails_without_retry(
+        self,
+        test_bot:KleinanzeigenBot,
+        base_ad_config:dict[str, Any],
+    ) -> None:
+        """Service categories (e.g. 210/280) have no shipping fieldset, so the options button never shows up.
+        That's a config error: raise AdFormValidationError so the publish loop doesn't burn its retries."""
+        ad_cfg = self._make_ad_with_options(base_ad_config | {"category": "210/280"}, ["DHL_2"])
+
+        async def click_side_effect(selector_type:Any, selector_value:str, **_:Any) -> None:
+            """Neither the shipping toggle nor the options button is rendered."""
+            raise TimeoutError(f"No HTML element found with ID '{selector_value}'")
+
+        probed:list[tuple[By, str]] = []
+
+        async def probe_side_effect(selector_type:Any, selector_value:str, **_:Any) -> None:
+            """Record the probe; the shipping fieldset is absent."""
+            probed.append((selector_type, selector_value))
+
+        with (
+            patch.object(test_bot, "web_click", new_callable = AsyncMock, side_effect = click_side_effect),
+            patch.object(test_bot, "web_probe", new_callable = AsyncMock, side_effect = probe_side_effect),
+            patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
+            patch("kleinanzeigen_bot.publishing_form.set_shipping_options", new_callable = AsyncMock) as options_mock,
+            pytest.raises(AdFormValidationError, match = "Category '210/280' does not offer shipping"),
+        ):
+            await _set_configured_shipping_options(
+                test_bot,
+                ad_cfg,
+                AdUpdateStrategy.REPLACE,
+                test_bot.timeout("quick_dom"),
+            )
+
+        assert (By.ID, "ad-shipping-enabled") in probed
+        options_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_missing_options_button_with_shipping_fieldset_stays_retryable(
+        self,
+        test_bot:KleinanzeigenBot,
+        base_ad_config:dict[str, Any],
+    ) -> None:
+        """If the shipping fieldset is there but the options button isn't (slow page), keep the TimeoutError so it's retried."""
+        ad_cfg = self._make_ad_with_options(base_ad_config, ["DHL_2"])
+
+        async def click_side_effect(selector_type:Any, selector_value:str, **_:Any) -> None:
+            """Toggle works, options button is missing."""
+            if selector_value == "ad-shipping-options":
+                raise TimeoutError("No HTML element found with ID 'ad-shipping-options'")
+
+        async def probe_side_effect(selector_type:Any, selector_value:str, **_:Any) -> Any:
+            """Shipping fieldset is rendered."""
+            return MagicMock() if (selector_type, selector_value) == (By.ID, "ad-shipping-enabled") else None
+
+        with (
+            patch.object(test_bot, "web_click", new_callable = AsyncMock, side_effect = click_side_effect),
+            patch.object(test_bot, "web_probe", new_callable = AsyncMock, side_effect = probe_side_effect),
+            patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
+            patch("kleinanzeigen_bot.publishing_form.set_shipping_options", new_callable = AsyncMock),
+            pytest.raises(TimeoutError, match = "ad-shipping-options"),
+        ):
+            await _set_configured_shipping_options(
+                test_bot,
+                ad_cfg,
+                AdUpdateStrategy.REPLACE,
+                test_bot.timeout("quick_dom"),
+            )
+
+    @pytest.mark.asyncio
     async def test_navigates_back_to_direct_size_selection(
         self,
         test_bot:KleinanzeigenBot,
@@ -2375,6 +2834,60 @@ class TestShippingOptionsDialog:
         assert checkbox_mocks["HERMES_003"].click.await_count == 0
 
     @pytest.mark.asyncio
+    async def test_replace_mode_selects_wanted_before_deselecting_defaults(
+        self,
+        test_bot:KleinanzeigenBot,
+        base_ad_config:dict[str, Any],
+    ) -> None:
+        """The dialog clears its carrier list once nothing is selected, so wanted carriers must be selected first."""
+        ad_cfg = self._make_ad_with_options(base_ad_config, ["DHL_20"])
+
+        radio_mock = self._mock_interactable_checkbox(checked = True)
+        weiter_mock = MagicMock()
+        weiter_mock.click = AsyncMock()
+        fertig_mock = MagicMock()
+        fertig_mock.click = AsyncMock()
+
+        # Live LARGE defaults: Hermes L-Paket and DHL Paket 10 kg are pre-selected.
+        checked = {"HERMES_004": True, "DHL_003": True, "DHL_004": False, "DHL_005": False}
+
+        def make_checkbox(code:str) -> MagicMock:
+            """Build a checkbox mock whose click toggles the shared selection state."""
+            el = MagicMock()
+            el.attrs = {"checked": ""} if checked[code] else {}
+
+            async def click() -> None:
+                """Toggle this carrier's selection state."""
+                checked[code] = not checked[code]
+
+            el.click = AsyncMock(side_effect = click)
+            return el
+
+        async def find_side_effect(selector_type:By, selector_value:str, **_:Any) -> MagicMock:
+            """Async side effect for mocking web_find calls."""
+            if selector_type == By.CSS_SELECTOR and "radio" in selector_value:
+                return radio_mock
+            if selector_type == By.TEXT and selector_value == "Weiter":
+                return weiter_mock
+            if selector_type == By.TEXT and selector_value == "Fertig":
+                return fertig_mock
+            if selector_type == By.CSS_SELECTOR and "checkbox" in selector_value:
+                if not any(checked.values()):
+                    raise TimeoutError("carrier list cleared")
+                code = selector_value.rsplit('"', 2)[-2]
+                return make_checkbox(code)
+            return MagicMock()
+
+        with (
+            patch.object(test_bot, "web_find", new_callable = AsyncMock, side_effect = find_side_effect),
+            patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
+        ):
+            await set_shipping_options(test_bot, ad_cfg, mode = AdUpdateStrategy.REPLACE)
+
+        assert checked == {"HERMES_004": False, "DHL_003": False, "DHL_004": False, "DHL_005": True}
+        fertig_mock.click.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_modify_mode_toggles_carriers(
         self,
         test_bot:KleinanzeigenBot,
@@ -2579,14 +3092,11 @@ class TestShippingOptionsDialog:
             if "window.location.href" in script:
                 return test_bot.page.url  # Return confirmation URL for ad_id extraction
             # Submit button JS click returns True (button found and clicked)
-            if "querySelectorAll('button')" in script:
+            if script in {publishing_submission._submit_button_script("inspect"), publishing_submission._submit_button_script("submit")}:
                 return True
             return None
 
         # Create mock elements
-        csrf_token_elem = MagicMock()
-        csrf_token_elem.attrs = {"content": "csrf-token-123"}
-
         shipping_form_elem = MagicMock()
         shipping_form_elem.attrs = {}
 
@@ -2604,7 +3114,6 @@ class TestShippingOptionsDialog:
         fertig_mock.click = AsyncMock()
 
         category_path_elem = MagicMock()
-        category_path_elem.apply = AsyncMock(return_value = "Test Category")
 
         # Mock the necessary web interaction methods
         with (
@@ -2612,6 +3121,7 @@ class TestShippingOptionsDialog:
             patch.object(test_bot, "web_click", new_callable = AsyncMock),
             patch.object(test_bot, "web_find", new_callable = AsyncMock) as mock_find,
             patch.object(test_bot, "web_probe", new_callable = AsyncMock) as mock_probe,
+            patch.object(test_bot, "web_apply", new_callable = AsyncMock, return_value = "Test Category"),
             patch.object(test_bot, "web_select", new_callable = AsyncMock),
             patch.object(test_bot, "web_input", new_callable = AsyncMock),
             patch.object(test_bot, "web_open", new_callable = AsyncMock),
@@ -2639,8 +3149,6 @@ class TestShippingOptionsDialog:
             # Mock web_find to simulate element detection
             async def mock_find_side_effect(selector_type:By, selector_value:str, **_:Any) -> Element | None:
                 """Async mock side effect for web_find calls."""
-                if selector_value == "meta[name=_csrf]":
-                    return csrf_token_elem
                 if selector_value == "myftr-shppngcrt-frm":
                     return shipping_form_elem
                 # Category link via By.TEXT
@@ -2662,7 +3170,10 @@ class TestShippingOptionsDialog:
             mock_find.side_effect = mock_find_side_effect
 
             # Mock web_check to return True for radio button checked state
-            with patch.object(test_bot, "web_check", new_callable = AsyncMock) as mock_check:
+            with (
+                patch.object(test_bot, "web_check", new_callable = AsyncMock) as mock_check,
+                patch.object(publishing_submission, "submit_and_confirm_ad", new_callable = AsyncMock, return_value = 12345),
+            ):
                 mock_check.return_value = True
 
                 # Test through the public interface by publishing an ad
@@ -2839,39 +3350,6 @@ class TestSelectButtonCombobox:
         # Stable contract: a single browser script receives safely quoted inputs.
         assert json.dumps(elem_id) in js
         assert json.dumps(option_value) in js
-
-    @pytest.mark.asyncio
-    async def test_select_button_combobox_js_contains_full_click_sequence(
-        self,
-        test_bot:KleinanzeigenBot,
-    ) -> None:
-        """The injected JS must dispatch a full click sequence (including mouseup/click)
-        and include document-level listbox search for portal-rendered menus."""
-        elem_id = "my-combobox-id"
-        option_value = "option_value"
-
-        with (
-            patch.object(test_bot, "web_execute", new_callable = AsyncMock, return_value = {"ok": True}) as mock_execute,
-        ):
-            await _select_button_combobox(test_bot, elem_id, option_value)
-
-        assert mock_execute.await_args is not None
-        js = str(mock_execute.await_args.args[0])
-        # Full click sequence: pointerdown + mousedown + mouseup + click
-        assert "PointerEvent('pointerdown'" in js
-        assert "MouseEvent('mousedown'" in js
-        assert "MouseEvent('mouseup'" in js
-        assert "MouseEvent('click'" in js
-        # Scoped portal fallback: aria-controls/owns association first, then visible portal candidates with aria-labelledby
-        assert "btn.getAttribute('aria-controls')" in js
-        assert "document.getElementById(controlledId)" in js
-        assert "btn.getAttribute('aria-owns')" in js
-        assert "document.getElementById(ownedId)" in js
-        assert "document.querySelectorAll('[role=\"listbox\"],[role=\"menu\"]')" in js
-        assert "getBoundingClientRect" in js
-        assert "aria-labelledby" in js
-        # Whitespace normalization in text matching
-        assert ".replace(/\\s+/g,' ').trim()" in js
 
     @pytest.mark.asyncio
     async def test_select_button_combobox_no_options_failure_raises_timeout(
@@ -3551,15 +4029,16 @@ class TestConditionSelector:
         assert handled is False
 
     @pytest.mark.asyncio
-    async def test_condition_no_trigger_id_clicks_marked_trigger(self, test_bot:KleinanzeigenBot) -> None:
-        """Without an id, click the trigger the JS marked, not the first aria-haspopup button (Fototipps)."""
-        marked_btn = MagicMock()
-        marked_btn.click = AsyncMock()
-        fototipps_btn = MagicMock()
-        fototipps_btn.click = AsyncMock()
+    async def test_condition_no_trigger_id_uses_marked_button_fallback(self, test_bot:KleinanzeigenBot) -> None:
+        """An ID-less condition trigger must not select the earlier photo-tips button."""
+        hp_btn = MagicMock()
+        hp_btn.click = AsyncMock()
+        photo_tips_btn = MagicMock()
+        photo_tips_btn.click = AsyncMock()
         dialog = MagicMock()
         radio = MagicMock()
         radio_attrs = MagicMock()
+        radio_attrs.id = "radio-condition-ok"
         radio_attrs.get.side_effect = lambda key, default = None: "radio-condition-ok" if key == "id" else default
         radio.attrs = radio_attrs
         radio.click = AsyncMock()
@@ -3568,21 +4047,21 @@ class TestConditionSelector:
         bestaetigen_btn = MagicMock()
         bestaetigen_btn.click = AsyncMock()
 
-        # The redesigned Zustand trigger has no id.
-        trigger_info = '{"found": true, "id": "", "ariaControls": ""}'
+        # trigger_info has found:true but no id — forces aria-haspopup fallback.
+        trigger_info = '{"found": true, "id": "", "ariaControls": "condition-dialog"}'
 
         async def probe_side_effect(selector_type:By, selector_value:str, **_:Any) -> Element | None:
             """Async side effect for mocking web_probe calls."""
             if selector_type == By.CSS_SELECTOR and 'input[type="radio"]' in selector_value and '"ok"' in selector_value:
                 return radio
+            if selector_type == By.CSS_SELECTOR and selector_value == 'button[data-kab-condition-trigger="true"]':
+                return hp_btn
             if selector_type == By.CSS_SELECTOR and "aria-haspopup" in selector_value:
-                return fototipps_btn
+                return photo_tips_btn
             return None
 
         async def find_side_effect(selector_type:By, selector_value:str, **_:Any) -> Element:
             """Async side effect for mocking web_find calls."""
-            if selector_type == By.CSS_SELECTOR and selector_value == "button[data-kab-condition-trigger]":
-                return marked_btn
             if selector_type == By.CSS_SELECTOR and selector_value == "dialog[open]":
                 return dialog
             if selector_type == By.CSS_SELECTOR and 'label[for="radio-condition-ok"]' in selector_value:
@@ -3600,18 +4079,23 @@ class TestConditionSelector:
             handled = await _set_condition(test_bot, "ok")
 
         assert handled is True
-        marked_btn.click.assert_awaited_once()
-        fototipps_btn.click.assert_not_awaited()
+        hp_btn.click.assert_awaited_once()
+        photo_tips_btn.click.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_condition_no_trigger_id_and_marked_trigger_missing_raises(self, test_bot:KleinanzeigenBot) -> None:
-        """When the marked trigger cannot be found, raise TimeoutError."""
-        trigger_info = '{"found": true, "id": "", "ariaControls": ""}'
+    async def test_condition_no_trigger_id_and_no_aria_haspopup_raises(self, test_bot:KleinanzeigenBot) -> None:
+        """When trigger_info has no id and no aria-haspopup button is found, raise TimeoutError."""
+        trigger_info = '{"found": true, "id": "", "ariaControls": "condition-dialog"}'
+
+        async def probe_side_effect(selector_type:By, selector_value:str, **_:Any) -> Element | None:
+            """Async side effect for mocking web_probe calls."""
+            # No aria-haspopup buttons found.
+            return None
 
         with (
             patch.object(test_bot, "web_execute", new_callable = AsyncMock, return_value = trigger_info),
-            patch.object(test_bot, "web_probe", new_callable = AsyncMock, return_value = None),
-            patch.object(test_bot, "web_find", new_callable = AsyncMock, side_effect = TimeoutError("not found")),
+            patch.object(test_bot, "web_probe", new_callable = AsyncMock, side_effect = probe_side_effect),
+            patch.object(test_bot, "web_find", new_callable = AsyncMock),
             patch.object(test_bot, "web_click", new_callable = AsyncMock),
             pytest.raises(TimeoutError, match = "Failed to set attribute"),
         ):

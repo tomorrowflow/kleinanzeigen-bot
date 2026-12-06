@@ -8,7 +8,22 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 import certifi
 
-from . import ad_loading, ad_stats, ad_status, ads_probe, delete_flow, download_flow, extend_flow, messagebox, messagebox_probe, messages_flow, reserve_flow
+from . import (
+    ad_loading,
+    ad_stats,
+    ad_status,
+    ads_probe,
+    category_fields_flow,
+    delete_flow,
+    download_flow,
+    extend_flow,
+    messagebox,
+    messagebox_probe,
+    messages_flow,
+    published_ads,
+    reserve_flow,
+    status_sync,
+)
 from . import login_flow as _login_flow
 from . import publishing_workflow as _publishing_workflow
 from . import runtime_config as _runtime_config
@@ -105,6 +120,7 @@ class KleinanzeigenBot(WebScrapingMixin):  # noqa: PLR0904
         self.ads_selector = parsed.ads_selector
         self._ads_selector_explicit = parsed.ads_selector_explicit
         self.keep_old_ads = parsed.keep_old_ads
+        self._category_arg = parsed.category_arg
         self._preserve_local_settings = parsed.preserve_local_settings
         self._messages_unread_only = parsed.messages_unread_only
         # messages-probe / ads-probe options
@@ -163,8 +179,18 @@ class KleinanzeigenBot(WebScrapingMixin):  # noqa: PLR0904
                     self._handle_update_content_hash()
                 case "status":
                     self._handle_status()
+                case "login":
+                    await self._handle_login()
+                case "list":
+                    await self._handle_list()
+                case "fields":
+                    await self._handle_fields()
+                case "sync-status":
+                    await self._handle_sync_status()
                 case "publish":
                     await self._handle_publish()
+                case "draft":
+                    await self._handle_draft()
                 case "update":
                     await self._handle_update()
                 case "delete":
@@ -301,6 +327,81 @@ class KleinanzeigenBot(WebScrapingMixin):  # noqa: PLR0904
         output = ad_status.render_status_rows(rows, color = use_color)
         print(output)
 
+    async def _handle_login(self) -> None:
+        """Let the user authenticate in the configured persistent browser profile."""
+        _misc.ensure(sys.stdin.isatty(), _("Manual login requires an interactive terminal."))
+        self._bootstrap_runtime()
+        _misc.ensure(
+            not self.browser_config.use_private_window
+            and not any(arg.lstrip("-").partition("=")[0] in {"headless", "incognito", "guest", "inprivate"} for arg in self.browser_config.arguments),
+            _("Manual login needs a persistent, visible browser session. Set browser.use_private_window to false and remove "
+              "--headless, --incognito, --guest and --inprivate from browser.arguments."),
+        )
+        await self.create_browser_session()
+        await self.web_open(self.root_url)
+        await _login_flow.click_gdpr_banner(self)
+        LOG.info("Complete login and any device verification in the browser, then return to this terminal.")
+        await _misc.ainput(_("Press ENTER when done..."))
+        try:
+            await self.web_open(self.root_url, reload_if_already_open = True)
+        except TimeoutError:
+            LOG.warning("Reloading the start page timed out. Checking the login state on the current page.")
+        detection = await self.get_login_state(capture_diagnostics = False)
+        _misc.ensure(detection.is_logged_in, _("Manual login could not be confirmed. Check the account and try again."))
+        LOG.info("Manual login confirmed. The browser session is saved in the configured profile.")
+
+    async def _handle_list(self) -> None:
+        """Show current online ads without loading or changing local ad files."""
+        self._bootstrap_runtime()
+        await self._open_logged_in_browser()
+        ads = await published_ads.fetch_published_ads(self, self.root_url, strict = True)
+        print(published_ads.render_published_ads(ads))
+
+    async def _handle_fields(self) -> None:
+        """Print the form fields of one category as JSON without submitting anything."""
+        if not self._category_arg:
+            LOG.error("Missing --category=<name or path> for the fields command.")
+            sys.exit(2)
+        self._bootstrap_runtime()
+        await self._open_logged_in_browser()
+        fields = await category_fields_flow.read_category_fields(self, self.root_url, self._category_arg, self.categories)
+        print(category_fields_flow.render_fields(fields))
+
+    async def _handle_sync_status(self) -> None:
+        """Write the online state and expiry date of published ads to their local ad files without changing anything online."""
+        # Validate before bootstrapping so config problems cannot mask this error.
+        if not ad_loading.is_valid_ads_selector(self.ads_selector, {"all"}):
+            if self._ads_selector_explicit:
+                LOG.error('Invalid --ads selector: "%s". Valid values: all or comma-separated numeric IDs.', self.ads_selector)
+                sys.exit(2)
+            self.ads_selector = "all"
+
+        self._bootstrap_runtime()
+        self._check_for_updates()
+
+        # All ad files are considered, including those with ``active: false``: ``active`` is a local
+        # publishing flag and says nothing about whether the ad is online.
+        loaded = ad_loading.load_ad_configs(
+            config_file_path = self.config_file_path,
+            ad_file_patterns = self.config.ad_files,
+            ad_defaults = self.config.ad_defaults,
+        )
+        ads = status_sync.select_ads_to_sync(loaded, self.ads_selector)
+        # With "all", online ads without a local file are reported even when no local ad has an ID yet.
+        if not ads and self.ads_selector != "all":
+            LOG.info("############################################")
+            LOG.info("DONE: No local ads with the given IDs found.")
+            LOG.info("############################################")
+            return
+
+        await self._open_logged_in_browser()
+        # Strict: an incomplete online list would wrongly report ads as "not found online".
+        online_ads = await published_ads.fetch_published_ads(self, self.root_url, strict = True)
+        status_sync.sync_ad_status(
+            ads, online_ads,
+            report_online_ads_without_local_file = self.ads_selector == "all",
+        )
+
     async def _handle_publish(self) -> None:
         self._bootstrap_runtime()
         self._check_for_updates()
@@ -322,6 +423,26 @@ class KleinanzeigenBot(WebScrapingMixin):  # noqa: PLR0904
             LOG.info("DONE: No new/outdated ads found.")
             LOG.info("############################################")
 
+    async def _handle_draft(self) -> None:
+        """Save new ads as Kleinanzeigen drafts without publishing them."""
+        self._bootstrap_runtime()
+        self._check_for_updates()
+
+        # Drafts are always new ads (no id), so numeric ids or other keywords make no sense here.
+        if self.ads_selector != "new":
+            if self._ads_selector_explicit:
+                LOG.error('Invalid --ads selector for draft: "%s". Valid values: new.', self.ads_selector)
+                sys.exit(2)
+            self.ads_selector = "new"
+
+        if ads := self.load_ads():
+            await self._open_logged_in_browser()
+            await _publishing_workflow.save_ad_drafts(self, ads, root_url = self.root_url, config = self.config)
+        else:
+            LOG.info("############################################")
+            LOG.info("DONE: No new ads found.")
+            LOG.info("############################################")
+
     async def _handle_update(self) -> None:
         self._bootstrap_runtime()
         # NOTE: intentionally no update check — see project safeguards
@@ -341,8 +462,24 @@ class KleinanzeigenBot(WebScrapingMixin):  # noqa: PLR0904
             LOG.info("############################################")
 
     async def _handle_delete(self) -> None:
+        # Deleting is irreversible, so never fall back to a default selector.
+        # Validate before bootstrapping so config problems cannot mask this error.
+        # Keyword lists (e.g. "all,due") are rejected; only numeric IDs may be combined.
+        if not self._ads_selector_explicit or not (
+            self.ads_selector in {"all", "due", "online-all"} or ad_loading.is_valid_ads_selector(self.ads_selector, set())
+        ):
+            LOG.error('Missing or invalid --ads selector: "%s". Valid values: all, due, online-all or comma-separated numeric IDs.', self.ads_selector)
+            sys.exit(2)
+
         self._bootstrap_runtime()
         self._check_for_updates()
+
+        if self.ads_selector == "online-all":
+            # Every ad the account lists online, independent of local ad files.
+            await self._open_logged_in_browser()
+            await delete_flow.delete_all_online_ads(self, self.root_url)
+            return
+
         if ads := self.load_ads():
             await self._open_logged_in_browser()
             await delete_flow.delete_ads(
@@ -407,9 +544,9 @@ class KleinanzeigenBot(WebScrapingMixin):  # noqa: PLR0904
 
     async def _handle_download(self) -> None:
         # ad IDs depends on selector — validate before bootstrap/config loading
-        if not ad_loading.is_valid_ads_selector(self.ads_selector, {"all", "new"}):
+        if not ad_loading.is_valid_ads_selector(self.ads_selector, {"all", "new", "drafts"}):
             if self._ads_selector_explicit:
-                LOG.error('Invalid --ads selector: "%s". Valid values: comma-separated keywords (all, new) or numeric IDs.', self.ads_selector)
+                LOG.error('Invalid --ads selector: "%s". Valid values: comma-separated keywords (all, new, drafts) or numeric IDs.', self.ads_selector)
                 sys.exit(2)
             self.ads_selector = "new"
         self._bootstrap_runtime()
@@ -623,6 +760,7 @@ class KleinanzeigenBot(WebScrapingMixin):  # noqa: PLR0904
             "timestamp": _misc.now().isoformat(timespec = "seconds"),
             "attempt": attempt,
             "page_url": getattr(page, "url", None),
+            "page_layout": await self.page_layout_summary(),
             "exception": {
                 "type": exc.__class__.__name__,
                 "message": str(exc),

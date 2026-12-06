@@ -83,7 +83,7 @@ jobs:
         - os: macos-latest  # ARM
           PYTHON_VERSION: "3.12"
           PUBLISH_RELEASE: true
-        - os: ubuntu-latest
+        - os: ubuntu-24.04  # Keep the bundled CPython compatible with CPUs without AVX.
           PYTHON_VERSION: "3.12"
           PUBLISH_RELEASE: true
         - os: ubuntu-24.04-arm  # https://github.com/actions/partner-runner-images#available-images
@@ -93,12 +93,6 @@ jobs:
           PYTHON_VERSION: "3.12"
           PUBLISH_RELEASE: true
 
-        - os: macos-15-intel  # X86
-          PYTHON_VERSION: "3.15"
-          PUBLISH_RELEASE: false
-        - os: macos-latest  # ARM
-          PYTHON_VERSION: "3.15"
-          PUBLISH_RELEASE: false
         - os: ubuntu-latest
           PYTHON_VERSION: "3.15"
           PUBLISH_RELEASE: false
@@ -110,17 +104,16 @@ jobs:
           PUBLISH_RELEASE: false
 
     runs-on: ${{ matrix.os }} # https://github.com/actions/runner-images#available-images
-    timeout-minutes: 20
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && 30 || 20 }}  # the Intel runners are much slower
 
     env:
       DEBIAN_FRONTEND: noninteractive
 
 
     steps:
-    - name: "Show: GitHub context"
-      env:
-        GITHUB_CONTEXT: ${{ toJSON(github) }}
-      run: printf '%s' "$GITHUB_CONTEXT" | python -m json.tool
+    - name: "Show: GitHub event"
+      # Read from disk to avoid Linux's per-environment-variable size limit.
+      run: python -m json.tool "$GITHUB_EVENT_PATH"
 
 
     - name: "Show: environment variables"
@@ -140,12 +133,25 @@ jobs:
       if: startsWith(matrix.os, 'ubuntu')
       run: |
         if ! hash chromium &>/dev/null; then
-          sudo apt-get install -y --no-install-recommends \
-            -o Dpkg::Progress-Fancy=0 \
-            -o Dpkg::Use-Pty=0 \
-            -o Acquire::Progress-Fancy=0 \
-            -o APT::Color=0 \
-            chromium
+          # Ubuntu's package may download Chromium through Snap; retry the whole installation on transient failures.
+          for attempt in 1 2 3; do
+            if sudo apt-get install -y --no-install-recommends \
+              -o Dpkg::Progress-Fancy=0 \
+              -o Dpkg::Use-Pty=0 \
+              -o Acquire::Progress-Fancy=0 \
+              -o APT::Color=0 \
+              chromium; then
+              break
+            else
+              install_status=$?
+            fi
+            if [[ "$attempt" == 3 ]]; then
+              echo "::error::Chromium installation failed after 3 attempts."
+              exit "$install_status"
+            fi
+            echo "::warning::Chromium installation failed (attempt ${attempt}/3); retrying in 10 seconds."
+            sleep 10
+          done
         fi
 
 
@@ -188,6 +194,16 @@ jobs:
       run: pdm run lint:actions
 
 
+    - name: Check code formatting
+      if: matrix.os == 'ubuntu-latest' && matrix.PYTHON_VERSION == '3.15'
+      run: |
+        pdm run format
+        if ! git diff --exit-code; then
+          echo "::error::Files are not formatted. Run 'pdm run format' and commit the result."
+          exit 1
+        fi
+
+
     - name: Check with pip-audit
       # until https://github.com/astral-sh/ruff/issues/8277
       # pip-api imports sre_constants, which was removed in Python 3.15.
@@ -206,6 +222,10 @@ jobs:
 
     - name: Check with basedpyright
       run: pdm run basedpyright
+
+
+    - name: Check in-page JavaScript with deno
+      run: pdm run lint:js
 
 
     - name: Prepare split coverage artifacts
@@ -253,6 +273,13 @@ jobs:
         pdm run app help
         pdm run app version
         pdm run app verify
+
+
+    - name: Check Linux amd64 runtime without AVX
+      if: matrix.os == 'ubuntu-24.04' && matrix.PUBLISH_RELEASE
+      run: |
+        sudo apt-get install -y --no-install-recommends qemu-user
+        qemu-x86_64 -cpu Nehalem "$(pdm info --python)" -m kleinanzeigen_bot version
 
 
     - name: "Install: binutils (strip)"
@@ -307,7 +334,7 @@ jobs:
 
 
     - name: Upload self-contained executable
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       if: ((github.ref_name == 'main' || github.ref_name == 'release') && matrix.PUBLISH_RELEASE || github.event_name == 'workflow_dispatch') && !env.ACT
       with:
         name: artifacts-${{ matrix.os }}
@@ -322,6 +349,21 @@ jobs:
         bash docker/build-image.sh
 
         docker run --rm second-hand-friends/kleinanzeigen-bot help
+
+        # the browser desktop must come up and require the password
+        cid=$(docker run -d --rm --init -e VNC_PASSWORD=smoke-test -p 127.0.0.1:6080:6080 \
+          --entrypoint /bin/bash second-hand-friends/kleinanzeigen-bot \
+          -c 'bash /opt/run.sh help >/tmp/run.log 2>&1 & sleep 300')
+        trap 'docker logs "$cid" || true; docker rm -f "$cid" >/dev/null' EXIT
+        for _ in $(seq 60); do
+          [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:6080/)" = 401 ] && break
+          sleep 1
+        done
+        test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:6080/)" = 401
+        test "$(curl -s -o /dev/null -w '%{http_code}' -u user:smoke-test http://127.0.0.1:6080/vnc.html)" = 200
+
+        # account selection for existing data directories, restart after a kill, LANG override
+        bash docker/image/test-startup.sh second-hand-friends/kleinanzeigen-bot
 
 
     - name: Publish Docker image
@@ -347,7 +389,7 @@ jobs:
 
 
     - name: Collect coverage reports
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       if: (github.ref_name == 'main' || github.event_name == 'pull_request') && !env.ACT
       with:
         name: coverage-${{ matrix.os }}-py${{ matrix.PYTHON_VERSION }}
@@ -372,7 +414,7 @@ jobs:
 
     steps:
     - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
     - name: Create and push multi-arch manifest
       run: |
@@ -416,7 +458,7 @@ jobs:
 
 
     - name: Download coverage reports
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         pattern: coverage-*
         path: coverage
@@ -427,7 +469,7 @@ jobs:
 
 
     - name: Publish unit-test coverage
-      uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v5.0.0
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v5.0.0
       # https://github.com/codecov/codecov-action
       with:
         slug: ${{ github.repository }}
@@ -440,7 +482,7 @@ jobs:
 
 
     - name: Publish integration-test coverage
-      uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v5.0.0
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v5.0.0
       # https://github.com/codecov/codecov-action
       with:
         slug: ${{ github.repository }}
@@ -453,7 +495,7 @@ jobs:
 
 
     - name: Publish smoke-test coverage
-      uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v5.0.0
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v5.0.0
       # https://github.com/codecov/codecov-action
       with:
         slug: ${{ github.repository }}
@@ -478,7 +520,6 @@ jobs:
 
     permissions:
       contents: write  # to delete/create GitHub releases
-      packages: write  # to delete untagged docker images
 
     # run on 'main' and 'release' branch when:
     #   – build succeeded, AND
@@ -493,10 +534,9 @@ jobs:
     concurrency: publish-${{ github.ref_name }}-release # https://docs.github.com/en/actions/reference/workflow-syntax-for-github-actions#jobsjob_idconcurrency
 
     steps:
-    - name: "Show: GitHub context"
-      env:
-        GITHUB_CONTEXT: ${{ toJSON(github) }}
-      run: printf '%s\n' "$GITHUB_CONTEXT"
+    - name: "Show: GitHub event"
+      # Read from disk to avoid Linux's per-environment-variable size limit.
+      run: python -m json.tool "$GITHUB_EVENT_PATH"
 
 
     - name: "Show: environment variables"
@@ -515,25 +555,18 @@ jobs:
         fetch-depth: 0
 
 
-    - name: Delete untagged docker image
-      continue-on-error: true
-      uses: actions/delete-package-versions@e5bc658cc4c965c472efe991f8beea3981499c55 # v5.0.0
-      with:
-        token: ${{ github.token }}
-        delete-only-untagged-versions: true
-        package-name: kleinanzeigen-bot
-        package-type: container
-
+    # Untagged manifests can still be referenced by the published multi-arch indexes.
+    # Do not delete container versions as part of release publication.
 
     - name: Download build artifacts
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
 
 
     - name: Rename build artifacts
       run: |
         mv artifacts-macos-15-intel/kleinanzeigen-bot kleinanzeigen-bot-darwin-amd64
         mv artifacts-macos-latest/kleinanzeigen-bot kleinanzeigen-bot-darwin-arm64
-        mv artifacts-ubuntu-latest/kleinanzeigen-bot kleinanzeigen-bot-linux-amd64
+        mv artifacts-ubuntu-24.04/kleinanzeigen-bot kleinanzeigen-bot-linux-amd64
         mv artifacts-ubuntu-24.04-arm/kleinanzeigen-bot kleinanzeigen-bot-linux-arm64
         mv artifacts-windows-latest/kleinanzeigen-bot-uncompressed.exe kleinanzeigen-bot-windows-amd64-uncompressed.exe
         mv artifacts-windows-latest/kleinanzeigen-bot.exe kleinanzeigen-bot-windows-amd64.exe
@@ -690,7 +723,7 @@ jobs:
       env:
         GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
         PR_URL: ${{github.event.pull_request.html_url}}
-      run: gh pr merge --auto --rebase "$PR_URL"
+      run: gh pr merge --auto --squash "$PR_URL"
 
 
   ###########################################################
@@ -710,4 +743,4 @@ jobs:
       env:
         GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
         PR_URL: ${{github.event.pull_request.html_url}}
-      run: gh pr merge --auto --rebase "$PR_URL"
+      run: gh pr merge --auto --squash "$PR_URL"

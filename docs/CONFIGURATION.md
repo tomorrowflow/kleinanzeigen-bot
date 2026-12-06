@@ -88,6 +88,8 @@ kleinanzeigen-bot --config /path/to/config.yaml publish
 
 Valid file extensions: `.json`, `.yaml`, `.yml`
 
+On POSIX systems (Linux/macOS), newly saved configuration, ad and state files are created with owner-only permissions (`0600`, subject to the process umask). Saving an existing file preserves its permission mode and POSIX owner/group. Atomic replacement does not preserve custom ACLs or update other hard-link aliases.
+
 ## Configuration Structure
 
 ### ad_files
@@ -192,6 +194,8 @@ download:
   preserve_local_settings: true  # if true, preserve local-only settings when re-downloading an already saved ad (default: true)
 ```
 
+- For ads with shipping, the download reads the selected predefined options from the ad's edit form (read only, one extra GET request, nothing is saved) and stores them as `shipping_options` without `shipping_costs`. The ad page itself only shows "Versand ab x €" for the cheapest selected option, often a promotional price, so matching that price finds at most one option. `excluded_shipping_options` also applies to the edit-form result. Only if the edit form is unavailable or lists no known option, the price match (including `include_all_matching_shipping_options`) is used as before.
+- If an ad is eligible for direct purchase but no predefined shipping option can be extracted (for example, no price match or all matches are excluded), the download saves `sell_directly: false` and `shipping_options: []` with a warning. Extracted shipping costs are retained. Review the shipping options before enabling direct purchase again; no carrier is guessed for this fallback, and `ad_defaults.sell_directly` does not re-enable it.
 - `download.dir` controls where `download` writes ad files.
 - Leaving `download.dir` at the default literal `downloaded-ads` keeps workspace-mode behavior (portable workspace folder in portable mode, XDG workspace folder in XDG mode).
 - Custom relative `download.dir` values are resolved relative to `config.yaml`, not the current shell working directory.
@@ -203,7 +207,7 @@ download:
 - `download.ad_file_name_template`: each placeholder may appear at most once.
 - `download.ad_file_name_template` must include `{id}` so downloaded filenames remain stable and unique.
 - `download.folder_name_max_length` limits folder names only; downloaded file stems use a separate filename budget.
-- `download.preserve_local_settings` (default: `true`) keeps local-only per-ad settings (`auto_price_reduction`, `republication_interval`, `repost_count`, `price_reduction_count`) when re-downloading an already saved ad. Set to `false` to reset these to defaults on re-download.
+- `download.preserve_local_settings` (default: `true`) keeps local-only per-ad settings (`auto_price_reduction`, `republication_interval`, `repost_count`, `price_reduction_count`, and the `sync-status` fields `online_state` and `expires_on`) when re-downloading an already saved ad. Set to `false` to reset these to defaults on re-download.
 
 Assume this sample ad:
 
@@ -271,9 +275,49 @@ Publishing configuration.
 
 ```yaml
 publishing:
+  package_selection: "MANUAL"     # one of: MANUAL (default when omitted), BASIS
   delete_old_ads: "AFTER_PUBLISH"  # one of: AFTER_PUBLISH, BEFORE_PUBLISH, NEVER
   delete_old_ads_by_title: true   # match by title before publish or for ID-less deletes; ambiguous matches are skipped
 ```
+
+With `delete_old_ads: AFTER_PUBLISH`, the original is deleted only when a single,
+limited-time inventory lookup confirms the replacement is active. If it is still
+under review or the lookup fails, the original stays online and both IDs are
+logged. The local file already records the replacement ID, so the retained
+original needs manual cleanup after the replacement becomes active; later runs
+do not automatically remove it.
+
+`package_selection` applies when Kleinanzeigen presents a recognized package-selection
+step, such as the vehicle publishing flow:
+
+- `MANUAL` (default when omitted): Leave package selection and final publication to
+  you in the browser. Finish publishing in the browser, then press Enter in the
+  terminal so the bot can verify publication. This requires a visible browser
+  window and an interactive terminal. The bot does not choose or submit a package
+  in this mode.
+- `BASIS` (explicit opt-in): Select the Basis package, verify that it is free and
+  selected, then submit the listing. If the free package cannot be verified,
+  publication stops without selecting a paid package.
+
+To enable automatic free Basis selection, set this explicitly in your configuration:
+
+```yaml
+publishing:
+  package_selection: "BASIS"
+```
+
+The equivalent JSON configuration fragment is:
+
+```json
+{
+  "publishing": {
+    "package_selection": "BASIS"
+  }
+}
+```
+
+Publishing flows without a package-selection step continue normally. Paid packages
+are never selected automatically.
 
 ### captcha
 
@@ -316,6 +360,22 @@ browser:
 - `--start-maximized` - Start browser maximized
 
 `suppress_unsupported_flag_warning` keeps Chromium's `--test-type` flag enabled by default to hide unsupported-command-line warnings. Set it to `false` in Docker or LXC environments without `CAP_SYS_PTRACE` if Chrome or Brave exits before the DevTools endpoint becomes available.
+
+**Minimum window width:**
+
+kleinanzeigen.de switches to its mobile layout below a viewport width of **768 pixels**. In that layout the desktop page header is not rendered, and with it the navigation entries the bot clicks to reach the ad list. A width of **1024 pixels or more** is recommended, because the desktop header is a fixed 970 pixels wide and overflows narrower windows.
+
+The bot measures the effective viewport width after the first page load and logs a warning - not an error - when it is below the breakpoint. Ad pages and the login page itself render identically at any width, so runs that only download or extract ads are not affected.
+
+Relevant settings:
+
+- `browser.arguments`: `--window-size=1024,1080` sets an explicit size. This value is used as-is, but it also disables the `viewport_sizes` randomization.
+- `humanization.viewport_sizes`: every entry should be at least 768 pixels wide. The chosen entry is randomized by up to 24 pixels in each direction, but never below 768 when the entry itself clears it. If no entry fits the available screen, the resize is skipped and the window keeps its initial size - on small displays (Xvfb, VNC, small VMs) that can be below the breakpoint.
+- On headless, Xvfb or VNC setups the display geometry is the actual limit, e.g. `Xvnc -geometry 1024x1080`.
+
+The width that actually counts is `window.innerWidth` in the running browser - that is the value CSS media queries evaluate against, and the value the warning reports.
+
+See [Browser Troubleshooting](./BROWSER_TROUBLESHOOTING.md#issue-viewport-too-narrow-mobile-layout) for the symptoms.
 
 For detailed browser connection troubleshooting, including Chrome 136+ security requirements and remote debugging setup, see [Browser Troubleshooting](./BROWSER_TROUBLESHOOTING.md).
 
@@ -391,6 +451,7 @@ The bot uses a layered DOM-first approach to detect login status:
 
     - Looks for `.mr-medium` element containing username
     - Falls back to `#user-email` ID
+    - Uses the visible (selection-based) text first and falls back to `textContent` when the marker is not rendered (e.g. the redesigned start page hides its header below 768px viewport width)
     - Uses `login_detection` timeout (see [config.default.yaml](./config.default.yaml) for current default)
     - Minimizes bot-like behavior by avoiding JSON API requests
 
@@ -406,7 +467,7 @@ The bot uses a layered DOM-first approach to detect login status:
 **Optional diagnostics:**
 
 - Enable `capture_on.login_detection` to capture screenshots and HTML dumps when login detection is inconclusive (`SELECTOR_TIMEOUT`, meaning expected selectors did not appear before timeout)
-- Enable `capture_on.publish` to capture screenshots, HTML dumps, and JSON payloads for each failed publish attempt (e.g., attempts 1–3).
+- Enable `capture_on.publish` to capture screenshots, HTML dumps, and JSON payloads for each failed publish attempt (e.g., attempts 1–3). The JSON contains a `page_layout` summary (URL, number of `astro-island` elements, offered `cat_*` IDs, viewport width) that tells redesigned (Astro) pages from classic ones so the HTML dump is not needed for that. The JSON also holds the ad config (including contact data), so review it before sharing.
 - Enable `capture_log_copy` to copy the entire bot log file when a diagnostic event triggers (e.g., `capture_on.publish` or `capture_on.login_detection`):
   - If multiple diagnostics trigger in the same run, the log will be copied multiple times
   - Review or redact artifacts before sharing publicly
