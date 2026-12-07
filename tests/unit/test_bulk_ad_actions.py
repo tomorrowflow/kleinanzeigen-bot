@@ -4,10 +4,12 @@
 """Bulk commands traverse simulated overview pages without a browser or network."""
 
 import re
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -25,14 +27,18 @@ class Overview:
         self.pages = pages
         self.failed_id = failed_id
         self.action = action
-        self.page = 0
+        # like the real overview, the last viewed page is restored unless the URL sets pageNumber (#1302)
+        self.page = len(pages) - 1
         self.visited:list[int] = []
         self.attempted:list[int] = []
         self.succeeded:list[int] = []
+        self.success_message = False
 
     async def open(self, url:str) -> None:
-        assert url == "https://example.invalid/m-meine-anzeigen.html"
-        self.page = 0
+        parts = urlsplit(url)
+        assert f"{parts.scheme}://{parts.netloc}{parts.path}" == "https://example.invalid/m-meine-anzeigen.html"
+        if page_number := parse_qs(parts.query).get("pageNumber"):
+            self.page = int(page_number[0]) - 1
         self.visited.append(self.page)
 
     async def next_page(self) -> None:
@@ -65,8 +71,22 @@ class Overview:
             if ad_id == self.failed_id:
                 raise TimeoutError("Simulated click timeout")
             self.succeeded.append(ad_id)
+            self.success_message = True
 
         return MagicMock(click = click)
+
+    async def extension_state(self, _script:str) -> str:
+        """Legacy overview without the choice dialog: a click shows the "Vielen Dank!" dialog."""
+        return "success" if self.success_message else "none"
+
+    async def close_dialog(self, *_args:Any, **_kwargs:Any) -> None:
+        self.success_message = False
+
+    @staticmethod
+    async def await_condition(condition:Callable[[], Awaitable[Any]], **_kwargs:Any) -> Any:
+        if result := await condition():
+            return result
+        raise TimeoutError("Condition not met")
 
     def published(self, ad_ids:list[int]) -> list[dict[str, Any]]:
         initial_state = "paused" if self.action == "activate" else "active"
@@ -112,7 +132,9 @@ async def test_bulk_command_visits_each_needed_page_once(
         patch.object(test_bot, "web_find", side_effect = overview.find),
         patch.object(test_bot, "web_find_all", side_effect = overview.find_all),
         patch.object(test_bot, "web_scroll_page_down", new_callable = AsyncMock),
-        patch.object(test_bot, "web_click", new_callable = AsyncMock),
+        patch.object(test_bot, "web_click", side_effect = overview.close_dialog),
+        patch.object(test_bot, "web_execute", side_effect = overview.extension_state),
+        patch.object(test_bot, "web_await", side_effect = overview.await_condition),
         patch.object(test_bot, "web_sleep", new_callable = AsyncMock) as sleep,
         patch("kleinanzeigen_bot.published_ads.fetch_published_ads", side_effect = fetch),
     ):

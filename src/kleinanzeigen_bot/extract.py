@@ -4,24 +4,30 @@
 import asyncio
 import errno
 import html
+import http.client as http_client
 import os
 import stat
 import time
+from collections.abc import Callable
 from gettext import gettext as _
 from string import Formatter
 
 import json, mimetypes, re, shutil  # isort: skip
 import urllib.error as urllib_error
+import urllib.parse as urllib_parse
 import urllib.request as urllib_request
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Final, cast
 
+from nodriver.core.connection import ProtocolException
+
 from kleinanzeigen_bot.model.ad_model import ContactPartial
 
+from . import category_picker
 from .model.ad_model import OPTION_NAME_BY_CARRIER_CODE, AdPartial, validate_condition_api_mapping
 from .model.config_model import AutoPriceReductionConfig, Config
-from .utils import dicts, files, i18n, loggers, misc, reflect
+from .utils import dicts, files, i18n, loggers, misc, page_scripts, reflect
 from .utils.web_scraping_mixin import Browser, By, WebScrapingMixin
 
 __all__ = [
@@ -31,6 +37,7 @@ __all__ = [
 LOG:Final[loggers.Logger] = loggers.get_logger(__name__)
 
 _BREADCRUMB_MIN_DEPTH:Final[int] = 2
+_CATEGORY_PATH_WITH_ATTRIBUTE_LEN:Final[int] = 3  # e.g. 161/227/playstation
 BREADCRUMB_RE = re.compile(r"/c(\d+)")
 _MAX_FILENAME_COMPONENT_LENGTH:Final[int] = 255
 _DOWNLOAD_STEM_SUFFIX_BUDGET:Final[int] = len("__img9999.jpeg")
@@ -42,6 +49,17 @@ _RMTREE_RETRY_DELAY_SECONDS:Final[float] = 0.25
 _LOG_SNIPPET_LIMIT:Final[int] = 120
 _ELLIPSIS:Final[str] = "..."
 _ELLIPSIS_LEN:Final[int] = len(_ELLIPSIS)
+_AD_DIMENSIONS_RE:Final[re.Pattern[str]] = re.compile(r'\{[^{}]*"ad_attributes"[^{}]*\}')
+# Narrower fallback for the dimensions object above: a single dimension value containing a curly
+# brace (e.g. click_campaign_parameters) truncates that match, but the attributes are still usable.
+_AD_ATTRIBUTES_RE:Final[re.Pattern[str]] = re.compile(r'"ad_attributes"\s*:\s*"([^"]*)"')
+# ad_type as published in the dimensions; the anonymous ad page uses "OFFERED", BelenConf "OFFER"
+_AD_TYPE_DIMENSION_TO_API:Final[dict[str, str]] = {"OFFER": "OFFER", "OFFERED": "OFFER", "WANTED": "WANTED"}
+_AD_PAGE_URL_PREFIX:Final[str] = "https://www.kleinanzeigen.de/s-anzeige/"
+# Selected shipping options in the ad edit form: hidden inputs and the island prop.
+_EDIT_FORM_SHIPPING_INPUT_PATTERN:Final[re.Pattern[str]] = re.compile(r'name="shippingOptions\[\d+\]\.id"\s+value="([A-Z]+_\d{3})"')
+_EDIT_FORM_SHIPPING_ISLAND_PATTERN:Final[re.Pattern[str]] = re.compile(r"&quot;shippingOptions&quot;:\[1,\[(.*?)\]\]")
+_CARRIER_CODE_PATTERN:Final[re.Pattern[str]] = re.compile(r'"([A-Z]+_\d{3})"')
 _OWNED_AD_TITLE_DECORATION_PREFIXES:Final[tuple[str, ...]] = ("Gelöscht",)
 _OWNED_AD_TITLE_DECORATION_RE:Final[re.Pattern[str]] = re.compile(
     rf"^(?:{'|'.join(re.escape(prefix) for prefix in _OWNED_AD_TITLE_DECORATION_PREFIXES)})\s*•\s*"
@@ -55,9 +73,35 @@ _CONDITION_DISPLAY_TO_API:Final[dict[str, str]] = {
 }
 validate_condition_api_mapping("_CONDITION_DISPLAY_TO_API", _CONDITION_DISPLAY_TO_API)
 _LABEL_TO_KEY:Final[dict[str, str]] = {
+    "art": "art_s",
     "zustand": "condition_s",
 }
 DOWNLOAD_CREATION_DATE_SELECTOR:Final[str] = "#viewad-extra-info > div:nth-child(1) > span:nth-child(2)"
+
+
+class _TrustedHostRedirectHandler(urllib_request.HTTPRedirectHandler):
+    """Follows redirects only while ``is_trusted`` accepts the target.
+
+    Returning ``None`` makes urllib raise the underlying ``HTTPError`` instead of
+    following the redirect, which the caller treats as a failed fetch.
+    """
+
+    def __init__(self, is_trusted:Callable[[str], bool]) -> None:
+        self._is_trusted = is_trusted
+
+    def redirect_request(  # noqa: PLR0917 signature is fixed by urllib
+        self,
+        req:urllib_request.Request,
+        fp:Any,
+        code:int,
+        msg:str,
+        headers:Any,
+        newurl:str,
+    ) -> urllib_request.Request | None:
+        if not self._is_trusted(newurl):
+            LOG.debug("Blocked untrusted redirect target during anonymous fallback: %s", newurl)
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _is_retryable_rmtree_error(error:BaseException) -> bool:
@@ -376,6 +420,10 @@ class AdExtractor(WebScrapingMixin):
                         preserved["repost_count"] = existing_data["repost_count"]
                     if "price_reduction_count" in existing_data:
                         preserved["price_reduction_count"] = existing_data["price_reduction_count"]
+                    # Snapshot of the last sync-status run; download itself does not record it.
+                    for key in ("online_state", "expires_on"):
+                        if existing_data.get(key) is not None:
+                            preserved[key] = existing_data[key]
 
                     if preserved:
                         # Build a fully validated instance from merged data,
@@ -534,10 +582,12 @@ class AdExtractor(WebScrapingMixin):
                 # Redesigned layout: images use Tailwind-style classes.
                 # Scope to the main article's image gallery to avoid picking up
                 # thumbnails from "other ads" or recommendation sections.
-                gallery_selector = "article img[src*='img.kleinanzeigen.de'][class*='object-contain']"
-                if await self.web_probe(By.CSS_SELECTOR, gallery_selector) is None:
-                    raise TimeoutError("No image area found.")
-                images = await self.web_find_all(By.CSS_SELECTOR, gallery_selector)
+                redesigned_images_selector = "article img[src*='img.kleinanzeigen.de'][class*='object-contain']"
+                await self._fail_fast_if_legacy_absent(
+                    has_island_fallback = bool(island_props and self._extract_island_image_urls(island_props)),
+                    selector_type = By.CSS_SELECTOR, selector_value = redesigned_images_selector,
+                )
+                images = await self.web_find_all(By.CSS_SELECTOR, redesigned_images_selector)
                 if not images:
                     raise TimeoutError("No image area found.")
 
@@ -713,6 +763,17 @@ class AdExtractor(WebScrapingMixin):
             await self.web_sleep()
         return True
 
+    async def _fail_fast_if_legacy_absent(self, *, has_island_fallback:bool, selector_type:By, selector_value:str) -> None:
+        """Raise ``TimeoutError`` at once if a legacy element is missing and the island data can replace it.
+
+        Redesigned (Astro) ad pages usually lack the classic markup, so a regular lookup would wait the
+        full timeout plus retries before the island fallback runs (#1287). When the island data holds this
+        field, a single ``quick_dom`` probe decides instead. Without that fallback (classic pages, or the
+        field missing from the island data) the regular retrying lookup still runs.
+        """
+        if has_island_fallback and await self.web_probe(selector_type, selector_value) is None:
+            raise TimeoutError(f"Legacy element {selector_value!r} not present on redesigned ad page")
+
     async def _extract_island_props(self) -> dict[str, Any]:
         """Extract the props JSON from the Astro island on redesigned ad pages.
 
@@ -725,18 +786,9 @@ class AdExtractor(WebScrapingMixin):
         Returns an empty dict if the island or its props cannot be parsed.
         """
         try:
-            raw = await self.web_execute("""(() => {
-                // Find the astro-island that contains ad data (imageDetails, userDetails, etc.)
-                const islands = document.querySelectorAll('astro-island');
-                for (const island of islands) {
-                    const props = island.getAttribute('props') || '';
-                    if (props.includes('imageDetails') || props.includes('formattedCreationDate') || props.includes('userDetails')) {
-                        return props;
-                    }
-                }
-                return null;
-            })()""")
+            raw = await self.web_execute(page_scripts.call("ad_island_props"))
             if not raw or not isinstance(raw, str):
+                LOG.debug("No Astro island with ad data found on %s", self.page.url)
                 return {}
             # getAttribute() returns an HTML-decoded value. Parse it directly
             # first so entity-like content inside JSON strings is preserved.
@@ -823,12 +875,22 @@ class AdExtractor(WebScrapingMixin):
 
         # Get BelenConf data which contains accurate ad_type information
         belen_conf = await self.web_execute("window.BelenConf")
+        dimensions = self._dimensions_from_belen_conf(belen_conf)
 
-        # Extract ad type from BelenConf - more reliable than URL pattern matching
-        # BelenConf contains "ad_type":"WANTED" or "ad_type":"OFFER" in dimensions
-        ad_type_from_conf = None
-        if isinstance(belen_conf, dict):
-            ad_type_from_conf = belen_conf.get("universalAnalyticsOpts", {}).get("dimensions", {}).get("ad_type")
+        # The redesigned (Astro) ad page defines neither window.BelenConf nor the legacy ad details
+        # markup, so the canonical dimensions have to come from somewhere else. The same ad URL served
+        # to an anonymous visitor still returns the classic layout including those dimensions
+        # (ad_attributes, ad_type, l3_category_id) - see issue #1257.
+        if not dimensions:
+            dimensions = await self._fetch_anonymous_ad_dimensions(ad_id) or {}
+            if not dimensions:
+                LOG.warning(
+                    "Ad %s: neither BelenConf nor the anonymous fallback delivered ad dimensions; "
+                    "category attributes may stay incomplete and publishing can fail.", ad_id)
+
+        # Extract ad type from the dimensions - more reliable than URL pattern matching
+        # The dimensions contain "ad_type":"WANTED" or "ad_type":"OFFER"/"OFFERED"
+        ad_type_from_conf = _AD_TYPE_DIMENSION_TO_API.get(dimensions.get("ad_type", ""))
         info["type"] = ad_type_from_conf if ad_type_from_conf in {"OFFER", "WANTED"} else ("OFFER" if "s-anzeige" in self.page.url else "WANTED")
 
         info["category"] = await self._extract_category_from_ad_page()
@@ -836,7 +898,7 @@ class AdExtractor(WebScrapingMixin):
         # append subcategory and change e.g. category "161/172" to "161/172/lautsprecher_kopfhoerer"
         # take subcategory from third_category_name as key 'art_s' sometimes is a special attribute (e.g. gender for clothes)
         # the subcategory isn't really necessary, but when set, the appropriate special attribute gets preselected
-        if isinstance(belen_conf, dict) and (third_category_id := belen_conf.get("universalAnalyticsOpts", {}).get("dimensions", {}).get("l3_category_id")):
+        if third_category_id := dimensions.get("l3_category_id"):
             info["category"] += f"/{third_category_id}"
 
         info["title"] = title
@@ -857,14 +919,26 @@ class AdExtractor(WebScrapingMixin):
 
         info["description"] = description_text.strip()
 
-        info["special_attributes"] = await self._extract_special_attributes_from_ad_page(belen_conf)
+        info["special_attributes"] = await self._extract_special_attributes_from_ad_page(dimensions, island_props = island_props)
+        info["category"] = await self._with_dependent_category_segment(info["category"], info["special_attributes"])
 
         if "schaden_s" in info["special_attributes"]:
             # change f to  'nein' and 't' to 'ja'
             info["special_attributes"]["schaden_s"] = info["special_attributes"]["schaden_s"].translate(str.maketrans({"t": "ja", "f": "nein"}))
-        info["price"], info["price_type"] = await self._extract_pricing_info_from_ad_page()
-        info["shipping_type"], info["shipping_costs"], info["shipping_options"] = await self._extract_shipping_info_from_ad_page(island_props = island_props)
+        info["price"], info["price_type"] = await self._extract_pricing_info_from_ad_page(island_props = island_props)
+        info["shipping_type"], info["shipping_costs"], info["shipping_options"] = await self._extract_shipping_info_from_ad_page(
+            island_props = island_props, ad_id = ad_id,
+        )
         info["sell_directly"] = await self._extract_sell_directly_from_ad_page()
+        if info["sell_directly"] and not info["shipping_options"]:
+            # Eligibility does not identify a carrier. Keep the extracted costs without
+            # inventing a predefined option or inheriting unrelated ad defaults.
+            info["sell_directly"] = False
+            info["shipping_options"] = []
+            LOG.warning(
+                "Ad %s: no predefined shipping option could be extracted. Saved with sell_directly=false; "
+                "review shipping_options before enabling direct purchase.", ad_id,
+            )
         info["images"] = await self._download_images_from_ad_page(directory, ad_file_stem, island_props = island_props)
         info["contact"] = await self._extract_contact_from_ad_page(island_props = island_props)
         info["id"] = ad_id
@@ -873,15 +947,29 @@ class AdExtractor(WebScrapingMixin):
         # to a broader query that works on the redesigned (Tailwind) layout,
         # then finally try the Astro island embedded JSON.
         creation_date:str | None = None
-        for date_selector in (DOWNLOAD_CREATION_DATE_SELECTOR, "#viewad-extra-info span"):
-            dom_date = await self._optional_text(By.CSS_SELECTOR, date_selector)
-            if self._is_valid_creation_date(dom_date):
-                creation_date = dom_date
-                break
-        if not creation_date and island_props:
-            island_date = self._unwrap_island_value(island_props.get("formattedCreationDate"))
-            if self._is_valid_creation_date(island_date):
-                creation_date = island_date
+        island_date = self._unwrap_island_value(island_props.get("formattedCreationDate")) if island_props else None
+        has_island_date = self._is_valid_creation_date(island_date)
+        try:
+            await self._fail_fast_if_legacy_absent(
+                has_island_fallback = has_island_date, selector_type = By.CSS_SELECTOR, selector_value = DOWNLOAD_CREATION_DATE_SELECTOR,
+            )
+            legacy_date = await self.web_text(By.CSS_SELECTOR, DOWNLOAD_CREATION_DATE_SELECTOR)
+            if self._is_valid_creation_date(legacy_date):
+                creation_date = legacy_date
+        except TimeoutError:
+            pass  # Legacy layout may omit the creation-date element.
+        if not creation_date:
+            try:
+                await self._fail_fast_if_legacy_absent(
+                    has_island_fallback = has_island_date, selector_type = By.CSS_SELECTOR, selector_value = "#viewad-extra-info span",
+                )
+                redesigned_date = await self.web_text(By.CSS_SELECTOR, "#viewad-extra-info span")
+                if self._is_valid_creation_date(redesigned_date):
+                    creation_date = redesigned_date
+            except TimeoutError:
+                pass  # Redesigned layout may lack #viewad-extra-info; fall through to island fallback
+        if not creation_date and has_island_date:
+            creation_date = island_date
         if not creation_date:
             raise TimeoutError(_("Could not extract creation date from any selector or Astro component data."))
 
@@ -1013,27 +1101,157 @@ class AdExtractor(WebScrapingMixin):
 
         return category
 
-    async def _extract_special_attributes_from_ad_page(self, belen_conf:dict[str, Any] | None) -> dict[str, str]:
+    @staticmethod
+    def _dimensions_from_belen_conf(belen_conf:dict[str, Any] | None) -> dict[str, Any]:
+        """Return the canonical ad dimensions from ``window.BelenConf``, or an empty dict if absent.
+
+        The redesigned (Astro) ad page does not define ``window.BelenConf`` at all.
         """
-        Extracts the special attributes from an ad page.
+        if not isinstance(belen_conf, dict):
+            return {}
+        opts = belen_conf.get("universalAnalyticsOpts")
+        dimensions = opts.get("dimensions") if isinstance(opts, dict) else None
+        return dimensions if isinstance(dimensions, dict) else {}
+
+    async def _with_dependent_category_segment(self, category:str, special_attributes:dict[str, str]) -> str:
+        """Append the value of the dependent picker attribute (e.g. the console of a video game) to ``category``.
+
+        The category picker asks for it as one more level (``161/227/playstation/playstation_4``); the
+        ad itself only carries it among its attributes, so the value is matched against the options
+        the picker offers below the third path segment.
+        """
+        if len([segment for segment in category.split("/") if segment]) != _CATEGORY_PATH_WITH_ATTRIBUTE_LEN:
+            return category
+        owned = {value.casefold() for value in special_attributes.values()}
+        for value, _label in await category_picker.dependent_picker_options(self, category):
+            if value.casefold() in owned:
+                return f"{category}/{value}"
+        return category
+
+    async def _fetch_anonymous_ad_dimensions(self, ad_id:int) -> dict[str, Any] | None:
+        """Fetch the canonical ad dimensions of ``ad_id`` with a single anonymous request.
+
+        The redesigned ad page carries neither ``window.BelenConf`` nor the legacy ad details
+        markup, but the same URL served to an anonymous visitor still embeds the canonical
+        dimensions (``ad_attributes``, ``ad_type``, ``l3_category_id``). Exactly one request is
+        made, without session cookies, after the regular interaction delay, and only when the
+        already loaded page had no dimensions.
+
+        :return: the dimension dictionary, or ``None`` when the request or the extraction failed
+        """
+        url = f"{_AD_PAGE_URL_PREFIX}{ad_id}"
+
+        await self.web_sleep()
+        page_html = await asyncio.to_thread(self._fetch_page_source_sync, url, self.timeout("page_load"))
+        if page_html is None:
+            LOG.warning("Ad %s: anonymous fallback request failed.", ad_id)
+            return None
+
+        dimensions = self._parse_ad_dimensions_html(page_html)
+        if dimensions is None:
+            LOG.warning("Ad %s: anonymous fallback response contains no usable ad dimensions.", ad_id)
+        return dimensions
+
+    def _is_trusted_ad_page_url(self, url:str) -> bool:
+        """Whether the anonymous fallback may request ``url``: https on a Kleinanzeigen host.
+
+        Reuses :meth:`WebScrapingMixin._is_kleinanzeigen_page` for the host check and only adds
+        the scheme requirement, so there is a single definition of "our host".
+        """
+        try:
+            scheme = urllib_parse.urlparse(url).scheme
+        except ValueError:
+            return False
+        return scheme == "https" and self._is_kleinanzeigen_page(url)
+
+    def _fetch_page_source_sync(self, url:str, timeout:float) -> str | None:
+        """Fetch a trusted URL without cookies and return its decoded body, or None on failure.
+
+        The caller builds the URL from the ad id, so it is trusted by construction; redirects are
+        followed only while they stay on a trusted host, so one cannot steer the request at an
+        internal address.
+        """
+        opener = urllib_request.build_opener(_TrustedHostRedirectHandler(self._is_trusted_ad_page_url))
+        request = urllib_request.Request(url, headers = {"Accept-Language": "de-DE,de;q=0.9"})  # noqa: S310 caller builds the URL
+        try:
+            with opener.open(request, timeout = timeout) as response:
+                charset = response.headers.get_content_charset() or "utf-8"
+                return cast("bytes", response.read()).decode(charset, errors = "replace")
+        except (urllib_error.URLError, urllib_error.HTTPError, OSError, ValueError, http_client.HTTPException) as ex:
+            # URLError/HTTPError: network, server or blocked-redirect errors;
+            # OSError: socket timeouts; ValueError: malformed URL;
+            # HTTPException: truncated or malformed response while reading the body - it does not
+            # inherit from OSError, so without it an IncompleteRead would abort the whole download
+            LOG.debug("Anonymous fallback request to %s failed: %s", url, ex)
+            return None
+
+    @staticmethod
+    def _parse_ad_dimensions_html(page_html:str) -> dict[str, Any] | None:
+        """Extract the canonical ad dimensions embedded in an ad page's HTML.
+
+        The dimensions are the JSON object carrying ``ad_attributes`` inside ``window.BelenConf``
+        (``universalAnalyticsOpts.dimensions``); the surrounding object uses JavaScript literal
+        syntax, the dimensions themselves are plain JSON.
+
+        When that object cannot be read as a whole - a dimension value containing a curly brace
+        truncates the match - the ``ad_attributes`` string is still recovered on its own, so the
+        category attributes survive even though ad type and third-level category do not.
+
+        :return: the dimension dictionary, or ``None`` when the page has none
+        """
+        match = _AD_DIMENSIONS_RE.search(page_html)
+        if match:
+            try:
+                dimensions = json.loads(match.group(0))
+            except json.JSONDecodeError:
+                dimensions = None
+            if isinstance(dimensions, dict):
+                return dimensions
+
+        attributes_match = _AD_ATTRIBUTES_RE.search(page_html)
+        if not attributes_match:
+            return None
+        # read straight out of the markup here, so entities may still be encoded
+        return {"ad_attributes": html.unescape(attributes_match.group(1))}
+
+    @staticmethod
+    def _parse_ad_attributes(ad_attributes:str) -> dict[str, str]:
+        """Parse the ``ad_attributes`` tracking string into API key/value pairs.
+
+        ``versand_s`` is dropped because shipping is modelled separately, ``seller_badges_s`` because
+        it is tracking data without a corresponding form field.
+
+        :param ad_attributes: e.g. ``"art_s:lautsprecher_kopfhoerer|condition_s:like_new|versand_s:t"``
+        :return: a dictionary (possibly empty) mapping attribute names to their values
+        """
+        # split once only: a value may itself contain a colon
+        parsed = dict(item.split(":", 1) for item in ad_attributes.split("|") if ":" in item)
+        return {key: value for key, value in parsed.items() if key.rsplit(".", 1)[-1] not in {"versand_s", "seller_badges_s"}}
+
+    async def _extract_special_attributes_from_ad_page(
+        self,
+        dimensions:dict[str, Any] | None,
+        *,
+        island_props:dict[str, Any] | None = None,
+    ) -> dict[str, str]:
+        """
+        Extracts the special attributes from the canonical ad dimensions.
+        Without dimension attributes, the ad details section and then the island data are used.
         If no items are available then special_attributes is empty
 
+        :param dimensions: the dimensions as returned by ``window.BelenConf``
+            (``universalAnalyticsOpts.dimensions``) or by :meth:`_fetch_anonymous_ad_dimensions`
+        :param island_props: optional Astro island props from the redesigned layout
         :return: a dictionary (possibly empty) where the keys are the attribute names, mapped to their values
         """
 
         # e.g. "art_s:lautsprecher_kopfhoerer|condition_s:like_new|versand_s:t"
-        if isinstance(belen_conf, dict):
-            opts = belen_conf.get("universalAnalyticsOpts", {})
-            special_attributes_str = opts.get("dimensions", {}).get("ad_attributes")
-        else:
-            special_attributes_str = None
+        special_attributes_str = dimensions.get("ad_attributes") if isinstance(dimensions, dict) else None
         if not special_attributes_str:
-            return await self._extract_special_attributes_from_dom()
-        special_attributes = dict(item.split(":") for item in special_attributes_str.split("|") if ":" in item)
-        special_attributes = {k: v for k, v in special_attributes.items() if not k.endswith(".versand_s") and k != "versand_s"}
-        return special_attributes
+            return await self._extract_special_attributes_from_dom(island_props) or self._extract_special_attributes_from_island(island_props)
+        return self._parse_ad_attributes(special_attributes_str)
 
-    async def _extract_special_attributes_from_dom(self) -> dict[str, str]:
+    async def _extract_special_attributes_from_dom(self, island_props:dict[str, Any] | None = None) -> dict[str, str]:
         """Extract special attributes from the ad details section as a fallback.
 
         Used when ``BelenConf.universalAnalyticsOpts.dimensions.ad_attributes`` is empty,
@@ -1043,10 +1261,11 @@ class AdExtractor(WebScrapingMixin):
         display labels (e.g. "Zustand") to API keys (e.g. "condition_s").
         """
         attributes:dict[str, str] = {}
-        if await self.web_probe(By.CSS_SELECTOR, "#viewad-details .addetailslist--detail") is None:
-            LOG.debug("No ad details section found on view page for DOM-based attribute extraction.")
-            return attributes
         try:
+            await self._fail_fast_if_legacy_absent(
+                has_island_fallback = bool(self._extract_special_attributes_from_island(island_props)),
+                selector_type = By.CSS_SELECTOR, selector_value = "#viewad-details .addetailslist--detail",
+            )
             detail_items = await self.web_find_all(
                 By.CSS_SELECTOR,
                 "#viewad-details .addetailslist--detail",
@@ -1058,69 +1277,136 @@ class AdExtractor(WebScrapingMixin):
 
         for item in detail_items:
             try:
-                value_text = (await self.web_text(By.CSS_SELECTOR, ".addetailslist--detail--value", parent = item)).strip().lower()
-                full_text = (await self.extract_visible_text(item)).strip().lower()
+                value_text = (await self.web_text(By.CSS_SELECTOR, ".addetailslist--detail--value", parent = item)).strip()
+                full_text = (await self.extract_visible_text(item)).strip()
             except TimeoutError:
                 LOG.debug("Skipping detail row without extractable value in DOM fallback.")
                 continue
-            label = full_text.removesuffix(value_text).strip()
+            label = full_text.lower().removesuffix(value_text.lower()).strip()
 
             attr_key = _LABEL_TO_KEY.get(label)
             if not attr_key:
                 continue
 
             if attr_key == "condition_s":
-                api_value = _CONDITION_DISPLAY_TO_API.get(value_text)
+                api_value = _CONDITION_DISPLAY_TO_API.get(value_text.lower())
                 if api_value:
                     attributes[attr_key] = api_value
             else:
+                # keep the display casing: publishing matches option labels case-sensitively
                 attributes[attr_key] = value_text
 
         if attributes:
             LOG.debug("Extracted special attributes from DOM fallback: %s", attributes)
         return attributes
 
-    async def _extract_pricing_info_from_ad_page(self) -> tuple[float | None, str]:
+    def _extract_special_attributes_from_island(self, island_props:dict[str, Any] | None) -> dict[str, str]:
+        """Extract special attributes from the ``localizedAttributes`` island prop of the redesigned layout.
+
+        The redesigned page has neither ``BelenConf`` attributes nor a ``#viewad-details`` section,
+        the attributes are only available as display labels/values (e.g. "Art" -> "Zubehör").
+        """
+        attributes:dict[str, str] = {}
+        localized_attributes = self._unwrap_island_value((island_props or {}).get("localizedAttributes"))
+        if not isinstance(localized_attributes, list):
+            return attributes
+
+        for raw_entry in localized_attributes:
+            entry = self._unwrap_island_value(raw_entry)
+            if not isinstance(entry, dict):
+                continue
+            label = self._unwrap_island_value(entry.get("localizedName"))
+            value = self._unwrap_island_value(entry.get("localizedValue"))
+            if not isinstance(label, str) or not isinstance(value, str):
+                continue
+
+            attr_key = _LABEL_TO_KEY.get(label.strip().lower())
+            if not attr_key:
+                continue
+
+            if attr_key == "condition_s":
+                api_value = _CONDITION_DISPLAY_TO_API.get(value.strip().lower())
+                if api_value:
+                    attributes[attr_key] = api_value
+            else:
+                attributes[attr_key] = value.strip()
+
+        if attributes:
+            LOG.debug("Extracted special attributes from island data: %s", attributes)
+        return attributes
+
+    def _extract_pricing_info_from_island(self, island_props:dict[str, Any] | None) -> tuple[int | None, str] | None:
+        """Return price and price type from the ``price`` island prop, or ``None`` if it is absent."""
+        price_data = self._unwrap_island_value((island_props or {}).get("price"))
+        if not isinstance(price_data, dict):
+            return None
+        price_type = self._unwrap_island_value(price_data.get("type"))
+        if not isinstance(price_type, str) or price_type not in {"FIXED", "NEGOTIABLE", "GIVE_AWAY"}:
+            price_type = "NOT_APPLICABLE"
+        amount = self._unwrap_island_value(price_data.get("amount"))
+        price = int(amount) if isinstance(amount, int | float) and not isinstance(amount, bool) else None
+        if price_type == "GIVE_AWAY":
+            price = None
+        elif price_type == "FIXED" and price is None:
+            price_type = "NOT_APPLICABLE"
+        LOG.debug("Falling back to price island prop: %s %s", price, price_type)
+        return price, price_type
+
+    async def _extract_pricing_info_from_ad_page(self, *, island_props:dict[str, Any] | None = None) -> tuple[int | None, str]:
         """
         Extracts the pricing information (price and pricing type) from an ad page.
 
+        On the redesigned (Astro) layout ``#viewad-price`` can be absent or empty
+        (e.g. on give-away ads). In that case the ``price`` island prop is used
+        as a fallback.
+
+        :param island_props: optional Astro island props from the redesigned layout
         :return: the price of the offer (optional); and the pricing type
         """
+        island_pricing = self._extract_pricing_info_from_island(island_props)
         try:
+            await self._fail_fast_if_legacy_absent(
+                has_island_fallback = island_pricing is not None and island_pricing[1] != "NOT_APPLICABLE",
+                selector_type = By.ID, selector_value = "viewad-price",
+            )
             price_str:str = await self.web_text(By.ID, "viewad-price")
-            price:int | None = None
-            match price_str.rsplit(maxsplit = 1)[-1]:
-                case "€":
-                    price_type = "FIXED"
-                    # replace('.', '') is to remove the thousands separator before parsing as int
-                    price = int(price_str.replace(".", "").split(maxsplit = 1)[0])
-                case "VB":
-                    price_type = "NEGOTIABLE"
-                    if price_str != "VB":  # can be either 'X € VB', or just 'VB'
-                        price = int(price_str.replace(".", "").split(maxsplit = 1)[0])
-                case "verschenken":
-                    price_type = "GIVE_AWAY"
-                case _:
-                    price_type = "NOT_APPLICABLE"
-            return price, price_type
         except TimeoutError:  # no 'commercial' ad, has no pricing box etc.
-            return None, "NOT_APPLICABLE"
+            return self._extract_pricing_info_from_island(island_props) or (None, "NOT_APPLICABLE")
 
-    async def _optional_text(self, selector_type:By, selector_value:str) -> str | None:
-        """Return the visible text of an optional ad-page element, or ``None`` if it is absent.
+        price_tokens = price_str.rsplit(maxsplit = 1)
+        if not price_tokens:  # price box present but empty (redesigned layout)
+            island_pricing = self._extract_pricing_info_from_island(island_props)
+            if island_pricing is None:
+                LOG.warning("Price element is empty and no price data was found; using price type NOT_APPLICABLE")
+                return None, "NOT_APPLICABLE"
+            return island_pricing
 
-        The ad page has settled by the time fields are extracted, so a single probe
-        suffices. ``web_text`` would wait out the full retry/backoff chain for every
-        element the redesigned layout no longer renders.
-        """
-        element = await self.web_probe(selector_type, selector_value)
-        if element is None:
-            return None
-        return await self.extract_visible_text(element)
+        price:int | None = None
+        match price_tokens[-1]:
+            case "€":
+                price_type = "FIXED"
+                # replace('.', '') is to remove the thousands separator before parsing as int
+                price = int(price_str.replace(".", "").split(maxsplit = 1)[0])
+            case "VB":
+                price_type = "NEGOTIABLE"
+                if price_str != "VB":  # can be either 'X € VB', or just 'VB'
+                    price = int(price_str.replace(".", "").split(maxsplit = 1)[0])
+            case "verschenken":
+                price_type = "GIVE_AWAY"
+            case _:
+                price_type = "NOT_APPLICABLE"
+        return price, price_type
 
-    async def _extract_shipping_text_from_dom(self) -> str | None:
+    async def _extract_shipping_text_from_dom(self, island_props:dict[str, Any] | None = None) -> str | None:
         """Return the legacy shipping wording element, or ``None`` if it is absent."""
-        return await self._optional_text(By.CLASS_NAME, "boxedarticle--details--shipping")
+        try:
+            await self._fail_fast_if_legacy_absent(
+                has_island_fallback = self._shipping_text_from_island_props(island_props) is not None,
+                selector_type = By.CLASS_NAME, selector_value = "boxedarticle--details--shipping",
+            )
+            return await self.web_text(By.CLASS_NAME, "boxedarticle--details--shipping")
+        except TimeoutError:
+            return None
 
     def _shipping_text_from_island_props(self, island_props:dict[str, Any] | None) -> str | None:
         """Return the shipping wording from the ``shippingHeader`` island prop, if present."""
@@ -1131,9 +1417,17 @@ class AdExtractor(WebScrapingMixin):
             return header.strip()
         return None
 
-    async def _extract_shipping_info_from_ad_page(self, *, island_props:dict[str, Any] | None = None) -> tuple[str, float | None, list[str] | None]:
+    async def _extract_shipping_info_from_ad_page(
+        self, *, island_props:dict[str, Any] | None = None, ad_id:int | None = None,
+    ) -> tuple[str, float | None, list[str] | None]:
         """
         Extracts shipping information from an ad page.
+
+        For a shipping ad, the selected options are read from the ad's edit form first (when
+        ``ad_id`` is given): the ad page only shows "Versand ab x €" for the cheapest selected
+        option, so matching that price finds at most one option, and none for a promotional price.
+        Price matching against the shipping-options API is only the fallback, e.g. for ads of
+        other users, whose edit form is not accessible.
 
         On the redesigned (Astro) layout the legacy shipping element
         (``boxedarticle--details--shipping``) is absent on owned ads. In that
@@ -1146,7 +1440,7 @@ class AdExtractor(WebScrapingMixin):
         """
         ship_type, ship_costs, shipping_options = "NOT_APPLICABLE", None, None
         try:
-            shipping_text = await self._extract_shipping_text_from_dom()
+            shipping_text = await self._extract_shipping_text_from_dom(island_props)
             if not shipping_text:
                 # Redesigned layout: legacy shipping element is absent or empty.
                 # Fall back to the shippingHeader Astro island prop, which
@@ -1160,7 +1454,12 @@ class AdExtractor(WebScrapingMixin):
                 ship_type = "PICKUP"
             elif shipping_text == "Versand möglich":
                 ship_type = "SHIPPING"
+                if ad_id is not None:
+                    shipping_options = await self._extract_shipping_options_from_edit_form(ad_id)
             elif "€" in shipping_text:
+                if ad_id is not None and (edit_form_options := await self._extract_shipping_options_from_edit_form(ad_id)):
+                    # The selection is known, so the displayed minimum price is not needed.
+                    return "SHIPPING", None, edit_form_options
                 shipping_price_parts = shipping_text.split(" ")
                 ship_type = "SHIPPING"
                 ship_costs = float(misc.parse_decimal(shipping_price_parts[-2]))
@@ -1210,6 +1509,38 @@ class AdExtractor(WebScrapingMixin):
             ship_type = "NOT_APPLICABLE"
 
         return ship_type, ship_costs, shipping_options
+
+    async def _extract_shipping_options_from_edit_form(self, ad_id:int) -> list[str] | None:
+        """Read the selected predefined shipping options from the ad's edit form (read only).
+
+        The edit form (``p-anzeige-bearbeiten.html``) is fetched with a plain GET request from the
+        current page context; nothing is clicked or saved. The selection is rendered as hidden inputs
+        ``shippingOptions[N].id`` carrying the carrier codes (e.g. ``HERMES_001``), with the
+        ``shippingOptions`` island prop as fallback.
+
+        :return: the bot's option names (e.g. ``["Hermes_Päckchen", "DHL_2"]``), or ``None`` if the
+                 form is unavailable or lists no known option
+        """
+        url = f"https://www.kleinanzeigen.de/p-anzeige-bearbeiten.html?adId={ad_id}"
+        try:
+            content = str((await self.web_request(url))["content"])
+        except (TimeoutError, AssertionError, ProtocolException, KeyError) as ex:
+            LOG.debug("Could not read shipping options from edit form of ad %s: %s", ad_id, ex)
+            return None
+
+        codes = _EDIT_FORM_SHIPPING_INPUT_PATTERN.findall(content)
+        if not codes and (island := _EDIT_FORM_SHIPPING_ISLAND_PATTERN.search(content)):
+            codes = _CARRIER_CODE_PATTERN.findall(html.unescape(island.group(1)))
+        options = [
+            OPTION_NAME_BY_CARRIER_CODE[code]
+            for code in dict.fromkeys(codes)
+            if code in OPTION_NAME_BY_CARRIER_CODE
+            and OPTION_NAME_BY_CARRIER_CODE[code] not in self.config.download.excluded_shipping_options
+        ]
+        if not options:
+            return None
+        LOG.info("Ad %s: shipping options read from edit form: %s", ad_id, ", ".join(options))
+        return options
 
     async def _extract_sell_directly_from_ad_page(self) -> bool | None:
         """
@@ -1280,13 +1611,18 @@ class AdExtractor(WebScrapingMixin):
                 except TimeoutError:  # edge case: name without link
                     name = await self.web_text(By.TAG_NAME, "span", parent = name_element)
             else:
-                # Redesigned layout: seller name is in a link to /s-bestandsliste.html?userId=
-                name_link = await self.web_probe(
+                # Redesigned layout: the first link to /s-bestandsliste.html?userId= is the avatar
+                # showing only the initials, so prefer the full name from the island data.
+                user_details = self._unwrap_island_value((island_props or {}).get("userDetails", {}))
+                island_name = self._unwrap_island_value(user_details.get("contactName", "")) if isinstance(user_details, dict) else ""
+                name_link = None if island_name else await self.web_probe(
                     By.CSS_SELECTOR,
                     "a[href*='/s-bestandsliste.html']",
                     parent = contact_person_element,
                 )
-                if name_link is not None:
+                if island_name:
+                    name = str(island_name)
+                elif name_link is not None:
                     name = await self.extract_visible_text(name_link)
                 elif island_props:
                     # Island fallback: extract contact name from embedded JSON

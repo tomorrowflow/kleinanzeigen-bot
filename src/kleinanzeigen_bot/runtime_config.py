@@ -36,8 +36,9 @@ WORKSPACE_FREE_COMMANDS:Final[frozenset[str]] = frozenset({"help", "version", "c
 VALID_COMMANDS:Final[frozenset[str]] = frozenset({
     "help", "version", "create-config", "diagnose", "verify",
     "update-check", "update-content-hash",
-    "publish", "status", "update", "delete", "extend", "download",
-    "reserve", "activate", "messages", "messages-probe", "ads-probe", "stats", "reply", "mark-read",
+    "publish", "draft", "status", "list", "update", "delete", "extend", "download",
+    "reserve", "activate", "login", "fields", "sync-status",
+    "messages", "messages-probe", "ads-probe", "stats", "reply", "mark-read",
 })
 
 
@@ -130,12 +131,9 @@ def load_config(config_file_path:str, workspace:_xdg_paths.Workspace | None, com
         # No workspace or disabled timing collection means we skip the collector entirely.
         timing_collector = None
 
-    # Merge order matters: bundled defaults first, deprecated aliases second, user overrides last.
+    # Merge order matters: bundled defaults first, user overrides last.
     categories:dict[str, str] = _dicts.load_dict_from_module(_resources, "categories.yaml", "")
     LOG.debug("Loaded %s categories from categories.yaml", len(categories))
-    deprecated_categories = _dicts.load_dict_from_module(_resources, "categories_old.yaml", "")
-    LOG.debug("Loaded %s categories from categories_old.yaml", len(deprecated_categories))
-    categories.update(deprecated_categories)
     if config.categories:
         categories.update(config.categories)
         LOG.debug("Loaded %s categories from config.yaml (custom)", len(config.categories))

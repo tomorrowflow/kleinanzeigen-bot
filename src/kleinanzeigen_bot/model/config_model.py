@@ -184,7 +184,8 @@ class DownloadConfig(ContextualModel):
         default = True,
         description = (
             "if true, preserves local-only settings (auto_price_reduction, republication_interval, "
-            "repost_count, price_reduction_count) when re-downloading an already saved ad. "
+            "repost_count, price_reduction_count, and the sync-status fields online_state and expires_on) "
+            "when re-downloading an already saved ad. "
             "Useful for picking up live changes without losing local configuration."
         ),
     )
@@ -232,7 +233,9 @@ class BrowserConfig(ContextualModel):
         description=(
             "additional Chromium command line switches (optional). Leave as [] for default behavior. "
             "See https://peter.sh/experiments/chromium-command-line-switches/ "
-            "Common: --headless (no GUI), --disable-dev-shm-usage (Docker fix), --user-data-dir=/path"
+            "Common: --headless (no GUI), --disable-dev-shm-usage (Docker fix), --user-data-dir=/path. "
+            "Note: a --window-size below 768 pixels width makes kleinanzeigen.de serve its mobile layout, "
+            "in which the page header is not rendered and header-dependent navigation can time out"
         ),
         examples = ['"--headless"', '"--disable-dev-shm-usage"', '"--user-data-dir=/path/to/profile"'],
     )
@@ -252,7 +255,11 @@ class BrowserConfig(ContextualModel):
     use_private_window:bool = Field(default = True, description = "open browser in private/incognito mode (recommended to avoid cookie conflicts)")
     user_data_dir:str | None = Field(
         default = "",
-        description = "custom browser profile directory (optional). Leave empty for auto-configured default",
+        description = (
+            "custom browser profile directory (optional). Leave empty to use a workspace-local profile "
+            "(portable mode: .temp/browser-profile beside the config file); a session kept in another "
+            "profile is then not reused, so the bot logs in again on every run"
+        ),
     )
     profile_name:str | None = Field(
         default = "",
@@ -289,6 +296,15 @@ class LocalPathRenamingConfig(ContextualModel):
 
 
 class PublishingConfig(ContextualModel):
+    package_selection:Literal["BASIS", "MANUAL"] = Field(
+        default = "MANUAL",
+        description = (
+            "how to handle a recognized package-selection step during publishing. "
+            "MANUAL (default when omitted) waits for the user to choose a package and publish in the browser. "
+            "Explicitly configure BASIS to automatically select the verified free Basis package and submit the ad"
+        ),
+        examples = ["MANUAL", "BASIS"],
+    )
     delete_old_ads:Literal["BEFORE_PUBLISH", "AFTER_PUBLISH", "NEVER"] | None = Field(
         default = "AFTER_PUBLISH", description = "when to delete old versions of republished ads", examples = ["BEFORE_PUBLISH", "AFTER_PUBLISH", "NEVER"]
     )
@@ -429,7 +445,12 @@ class HumanizationConfig(ContextualModel):
             "2560x1440", "1920x1200", "1920x1080", "1728x1117",
             "1680x1050", "1600x900", "1536x864", "1512x982", "1440x900", "1366x768",
         ],
-        description = "whitelist of WxH desktop window sizes to randomly choose from when randomize_viewport is enabled",
+        description = (
+            "whitelist of WxH desktop window sizes to randomly choose from when randomize_viewport is enabled. "
+            "Entries narrower than 768 pixels trigger the mobile layout of kleinanzeigen.de; the randomization "
+            "never reduces a wider entry below that. When no entry fits the available screen the resize is "
+            "skipped and the window keeps its initial size, which on small displays can be below the breakpoint"
+        ),
         examples = ['"1920x1080"', '"1366x768"'],
     )
 

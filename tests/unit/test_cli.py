@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
+import os
 import runpy
 import sys
 from datetime import timedelta
@@ -18,7 +19,7 @@ import pytest
 
 from kleinanzeigen_bot import cli, runtime_config
 from kleinanzeigen_bot.utils import i18n, loggers
-from kleinanzeigen_bot.utils.exceptions import CaptchaEncountered
+from kleinanzeigen_bot.utils.exceptions import AdBatchError, CaptchaEncountered
 
 pytestmark = pytest.mark.unit
 
@@ -162,12 +163,13 @@ class TestCliMain:
     def _fake_bot() -> SimpleNamespace:
         return SimpleNamespace(close_browser_session = lambda: None, run = lambda args: object())
 
-    def test_main_forwards_unhandled_exceptions_to_error_handler(self, monkeypatch:pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("error", [RuntimeError("boom"), AdBatchError("Failed to publish 1 ad")])
+    def test_main_forwards_unhandled_exceptions_to_error_handler(self, monkeypatch:pytest.MonkeyPatch, error:Exception) -> None:
         handled:dict[str, object] = {}
 
         class FailingLoop:
             def run_until_complete(self, _coro:object) -> None:
-                raise RuntimeError("boom")
+                raise error
 
         def handle_exception(exc_type:object, exc:object, _traceback:object) -> None:
             handled.update(exc_type = exc_type, exc = exc)
@@ -180,8 +182,8 @@ class TestCliMain:
         with pytest.raises(SystemExit) as exc_info:
             cli.main(["script.py", "version"])
 
-        assert handled["exc_type"] is RuntimeError
-        assert str(handled["exc"]) == "boom"
+        assert handled["exc_type"] is type(error)
+        assert handled["exc"] is error
         assert exc_info.value.code == 1
 
     def test_main_reraises_captcha(self, monkeypatch:pytest.MonkeyPatch) -> None:
@@ -210,6 +212,42 @@ class TestCliMain:
 
         assert exc_info.value.code == 0
         assert calls == [["kleinanzeigen-bot", "version"]]
+
+
+class TestFrozenLibraryPathRestore:
+    """Tests for _restore_library_path_for_subprocesses (PyInstaller LD_LIBRARY_PATH leak)."""
+
+    @pytest.fixture(autouse = True)
+    def _frozen_linux(self, monkeypatch:pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(cli, "is_frozen", lambda: True)
+        monkeypatch.setattr(sys, "platform", "linux")
+
+    def test_restores_original_value(self, monkeypatch:pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/bundle/_MEI123")
+        monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/opt/lib")
+
+        cli._restore_library_path_for_subprocesses()  # noqa: SLF001
+
+        assert os.environ["LD_LIBRARY_PATH"] == "/opt/lib"
+
+    def test_removes_bundle_path_when_no_original(self, monkeypatch:pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/bundle/_MEI123")
+        monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising = False)
+
+        cli._restore_library_path_for_subprocesses()  # noqa: SLF001
+
+        assert "LD_LIBRARY_PATH" not in os.environ
+
+    @pytest.mark.parametrize(("frozen", "platform"), [(False, "linux"), (True, "darwin"), (True, "win32")])
+    def test_leaves_environment_untouched_elsewhere(self, monkeypatch:pytest.MonkeyPatch, frozen:bool, platform:str) -> None:
+        monkeypatch.setattr(cli, "is_frozen", lambda: frozen)
+        monkeypatch.setattr(sys, "platform", platform)
+        monkeypatch.setenv("LD_LIBRARY_PATH", "/bundle/_MEI123")
+        monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising = False)
+
+        cli._restore_library_path_for_subprocesses()  # noqa: SLF001
+
+        assert os.environ["LD_LIBRARY_PATH"] == "/bundle/_MEI123"
 
 
 class TestNodriverPatchGuard:

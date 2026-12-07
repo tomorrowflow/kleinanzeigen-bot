@@ -9,26 +9,41 @@ import fnmatch
 import json
 import logging
 import os
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from nodriver.core.connection import ProtocolException
 
+from kleinanzeigen_bot import publishing_submission
 from kleinanzeigen_bot.app import KleinanzeigenBot
-from kleinanzeigen_bot.model.ad_model import Ad, AdUpdateStrategy
+from kleinanzeigen_bot.model.ad_model import Ad, AdPartial, AdUpdateStrategy
 from kleinanzeigen_bot.model.config_model import (
     AutoPriceReductionConfig,
     DiagnosticsConfig,
 )
 from kleinanzeigen_bot.published_ads import PublishedAdsFetchIncompleteError
-from kleinanzeigen_bot.publishing_workflow import SUBMISSION_MAX_RETRIES, PostPublishPersistenceError, open_ad_for_edit
-from kleinanzeigen_bot.utils.exceptions import CategoryResolutionError, FormValidationError, PublishSubmissionUncertainError
+from kleinanzeigen_bot.publishing_workflow import SUBMISSION_MAX_RETRIES, PostPublishPersistenceError, delete_old_ad_if_needed, open_ad_for_edit
+from kleinanzeigen_bot.utils import dicts, page_scripts
+from kleinanzeigen_bot.utils.exceptions import (
+    AdBatchError,
+    AdFormValidationError,
+    CategoryResolutionError,
+    ManualPackageSelectionRequiredError,
+    PublishSubmissionUncertainError,
+)
 from kleinanzeigen_bot.utils.web_scraping_mixin import By
 from tests.conftest import build_published_ads, build_update_ad
+
+
+async def _await_condition(condition:Any, **_:Any) -> Any:
+    result = await condition()
+    if not result:
+        raise TimeoutError("confirmation not observed")
+    return result
 
 
 @pytest.fixture
@@ -40,6 +55,67 @@ def mock_page() -> MagicMock:
     mock.click = AsyncMock()
     mock.type = AsyncMock()
     return mock
+
+
+class TestBatchValidationFailures:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["publish", "update"])
+    async def test_all_reserved_ads_complete_without_failure(
+        self, test_bot:KleinanzeigenBot, base_ad_config:dict[str, Any], operation:str,
+    ) -> None:
+        """Skipping a reserved ad does not turn a successful run into a failure."""
+        reserved = build_update_ad(base_ad_config, 101, "Reserved Test Ad")
+        with (
+            patch(
+                "kleinanzeigen_bot.published_ads.fetch_published_ads", new_callable = AsyncMock,
+                return_value = build_published_ads((101, "paused")),
+            ),
+            patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock) as publish,
+        ):
+            await getattr(test_bot, f"{operation}_ads")([reserved])
+
+        publish.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["publish", "update"])
+    @pytest.mark.parametrize(("failure", "expected_message"), [
+        (AdFormValidationError("Art: Bitte gib einen Wert ein."), "Correct the ad configuration before retrying."),
+        (
+            ManualPackageSelectionRequiredError("manual package selection needs a terminal"),
+            "Run in an interactive terminal or explicitly configure publishing.package_selection: BASIS.",
+        ),
+    ], ids = ["form-validation", "manual-package-selection"])
+    async def test_continues_after_nonretryable_failure_and_reports_failed_batch(
+        self, test_bot:KleinanzeigenBot, base_ad_config:dict[str, Any], operation:str,
+        failure:AdFormValidationError | ManualPackageSelectionRequiredError, expected_message:str, caplog:pytest.LogCaptureFixture,
+    ) -> None:
+        """Reject an ad once, process the next ad, and report the required corrective action."""
+        rejected = build_update_ad(base_ad_config, 101, "Invalid Ad")
+        good = build_update_ad(base_ad_config, 102, "Valid Test Ad")
+        test_bot.keep_old_ads = True
+        with (
+            patch(
+                "kleinanzeigen_bot.published_ads.fetch_published_ads", new_callable = AsyncMock,
+                return_value = build_published_ads((101, "active"), (102, "active")),
+            ),
+            patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock, side_effect = [failure, 102]) as publish,
+            patch.object(test_bot, "_capture_publish_error_diagnostics_if_enabled", new_callable = AsyncMock) as diagnostics,
+            patch.object(test_bot, "web_sleep", new_callable = AsyncMock) as sleep,
+            patch.object(test_bot, "web_await", new_callable = AsyncMock, return_value = True),
+            pytest.raises(AdBatchError, match = f"Failed to {operation} 1 ad"),
+        ):
+            await getattr(test_bot, f"{operation}_ads")([rejected, good])
+
+        assert [item.args[2].id for item in publish.await_args_list] == [101, 102]
+        sleep.assert_not_awaited()
+        diagnostics.assert_awaited_once()
+        assert diagnostics.await_args is not None
+        assert diagnostics.await_args.args[-1] is failure
+        assert str(failure) in caplog.text
+        assert expected_message in caplog.text
+        assert "Manual recovery required" not in caplog.text
+        assert "reached submit boundary" not in caplog.text
+        assert "1 ad (1 failed)" in caplog.text
 
 
 class TestKleinanzeigenBotUpdateAdsResilience:
@@ -84,6 +160,7 @@ class TestKleinanzeigenBotUpdateAdsResilience:
             patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock, side_effect = publish_side_effect) as publish_mock,
             patch.object(test_bot, "web_sleep", new_callable = AsyncMock) as sleep_mock,
             patch.object(test_bot, "web_await", new_callable = AsyncMock, return_value = True),
+            pytest.raises(AdBatchError, match = "Failed to update 1 ad"),
         ):
             await test_bot.update_ads([ad_one, ad_two])
 
@@ -121,50 +198,12 @@ class TestKleinanzeigenBotUpdateAdsResilience:
             patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock, side_effect = publish_side_effect) as publish_mock,
             patch.object(test_bot, "web_sleep", new_callable = AsyncMock) as sleep_mock,
             patch.object(test_bot, "web_await", new_callable = AsyncMock, return_value = True),
+            pytest.raises(AdBatchError, match = "Failed to update 1 ad"),
         ):
             await test_bot.update_ads([ad_one, ad_two])
 
         assert publish_mock.await_count == 2
         sleep_mock.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_update_ads_form_validation_error_is_not_retried(
-        self,
-        test_bot:KleinanzeigenBot,
-        base_ad_config:dict[str, Any],
-        caplog:pytest.LogCaptureFixture,
-    ) -> None:
-        """Form field errors during ad updates are reported and not retried; later ads still run."""
-        ad_one = build_update_ad(base_ad_config, 305, "Form Error Update")
-        ad_two = build_update_ad(base_ad_config, 306, "Second Update")
-
-        async def publish_side_effect(
-            _web:Any,
-            _ad_file:str,
-            ad_cfg:Ad,
-            _ad_cfg_orig:dict[str, Any],
-            _published_ads:list[dict[str, Any]],
-            _mode:AdUpdateStrategy,
-            **kwargs:Any,
-        ) -> None:
-            if ad_cfg.id == 305:
-                raise FormValidationError(["'Art': Bitte gib einen Wert ein. [special_attributes key: art_s]"])
-
-        with (
-            patch(
-                "kleinanzeigen_bot.published_ads.fetch_published_ads",
-                new_callable = AsyncMock,
-                return_value = build_published_ads((305, "active"), (306, "active")),
-            ),
-            patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock, side_effect = publish_side_effect) as publish_mock,
-            patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
-            patch.object(test_bot, "web_await", new_callable = AsyncMock, return_value = True),
-            caplog.at_level(logging.ERROR),
-        ):
-            await test_bot.update_ads([ad_one, ad_two])
-
-        assert [call.args[2].id for call in publish_mock.await_args_list] == [305, 306]
-        assert "[special_attributes key: art_s]" in caplog.text
 
     @pytest.mark.asyncio
     async def test_update_ads_category_resolution_error_is_not_retried(self, test_bot:KleinanzeigenBot, base_ad_config:dict[str, Any]) -> None:
@@ -193,6 +232,7 @@ class TestKleinanzeigenBotUpdateAdsResilience:
             patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock, side_effect = publish_side_effect) as publish_mock,
             patch.object(test_bot, "web_sleep", new_callable = AsyncMock) as sleep_mock,
             patch.object(test_bot, "web_await", new_callable = AsyncMock, return_value = True),
+            pytest.raises(AdBatchError, match = "Failed to update 1 ad"),
         ):
             await test_bot.update_ads([ad_one, ad_two])
 
@@ -242,31 +282,45 @@ class TestKleinanzeigenBotPublishAdsBasics:
     """Publish-ads orchestration tests moved from TestKleinanzeigenBotBasics."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("replacement_state", ["active", "pending", "absent", "unavailable", "http_error"])
     async def test_publish_ads_triggers_publish_and_cleanup(
         self,
         test_bot:KleinanzeigenBot,
         base_ad_config:dict[str, Any],
         mock_page:MagicMock,
+        replacement_state:str,
     ) -> None:
-        """Simulate publish job wiring without hitting the live site."""
+        """Delete the original only when the exact replacement is active."""
         test_bot.page = mock_page
         test_bot.config.publishing.delete_old_ads = "AFTER_PUBLISH"
         test_bot.keep_old_ads = False
 
-        payload:dict[str, Any] = {"ads": [], "paging": {"pageNum": 1, "last": 1}}
-        ad_cfgs:list[tuple[str, Ad, dict[str, Any]]] = [("ad.yaml", Ad.model_validate(base_ad_config), {})]
+        original = {"id": 42, "state": "active"}
+        ads = [original, {"id": 7, "state": "active"}]
+        if replacement_state in {"active", "pending"}:
+            ads.append({"id": 12345, "state": replacement_state})
+        paging = {"pageNum": 1, "last": 1}
+        initial = {"content": json.dumps({"ads": [original], "paging": paging})}
+        # Found IDs can use the first page even for a multi-page inventory.
+        replacement_paging = {"pageNum": 1, "last": 2, "next": 2} if replacement_state in {"active", "pending"} else paging
+        replacement:dict[str, str] | Exception = {"content": json.dumps({"ads": ads, "paging": replacement_paging})}
+        if replacement_state == "unavailable":
+            replacement = {"content": "invalid response"}
+        elif replacement_state == "http_error":
+            replacement = AssertionError("503 Service Unavailable")
+        ad_cfgs:list[tuple[str, Ad, dict[str, Any]]] = [("ad.yaml", Ad.model_validate(base_ad_config | {"id": 42}), {})]
 
         with (
-            patch.object(test_bot, "web_request", new_callable = AsyncMock, return_value = {"content": json.dumps(payload)}) as web_request_mock,
-            patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock) as publish_ad_mock,
+            patch.object(test_bot, "web_request", new_callable = AsyncMock, side_effect = [initial, replacement]) as web_request_mock,
+            patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock, return_value = 12345) as publish_ad_mock,
             patch.object(test_bot, "web_await", new_callable = AsyncMock, return_value = True) as web_await_mock,
             patch("kleinanzeigen_bot.delete_flow.delete_ad", new_callable = AsyncMock) as delete_ad_mock,
         ):
             await test_bot.publish_ads(ad_cfgs)
 
-            # web_request is called once for initial published-ads snapshot
             expected_url = f"{test_bot.root_url}/m-meine-anzeigen-verwalten.json?sort=DEFAULT&pageNum=1"
-            web_request_mock.assert_awaited_once_with(expected_url)
+            assert web_request_mock.await_count == 2
+            web_request_mock.assert_awaited_with(expected_url)
             publish_ad_mock.assert_awaited_once()
             call_args = publish_ad_mock.call_args
             assert call_args is not None
@@ -274,12 +328,41 @@ class TestKleinanzeigenBotPublishAdsBasics:
             assert call_args.args[2] is ad_cfgs[0][1]
             assert call_args.args[5] == AdUpdateStrategy.REPLACE
             web_await_mock.assert_awaited_once()
-            delete_ad_mock.assert_awaited_once_with(
-                web = test_bot, root_url = test_bot.root_url,
-                ad_cfg = ad_cfgs[0][1],
-                published_ads_list = [],
-                delete_old_ads_by_title = False,
+            if replacement_state == "active":
+                delete_ad_mock.assert_awaited_once_with(
+                    web = test_bot, root_url = test_bot.root_url,
+                    ad_cfg = ad_cfgs[0][1],
+                    published_ads_list = [original],
+                    delete_old_ads_by_title = False,
+                )
+            else:
+                delete_ad_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_replacement_inventory_timeout_keeps_original(
+        self,
+        test_bot:KleinanzeigenBot,
+        base_ad_config:dict[str, Any],
+    ) -> None:
+        test_bot.config.publishing.delete_old_ads = "AFTER_PUBLISH"
+        original = Ad.model_validate(base_ad_config | {"id": 42})
+
+        async def stalled_request(_url:str) -> None:
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(test_bot, "effective_timeout", return_value = 0),
+            patch.object(test_bot, "web_request", side_effect = stalled_request) as request_mock,
+            patch("kleinanzeigen_bot.delete_flow.delete_ad", new_callable = AsyncMock) as delete_ad_mock,
+        ):
+            await delete_old_ad_if_needed(
+                test_bot, original, [{"id": 42, "state": "active"}],
+                timing = "AFTER_PUBLISH", keep_old_ads = False, config = test_bot.config,
+                root_url = test_bot.root_url, replacement_ad_id = 12345,
             )
+
+        request_mock.assert_awaited_once()
+        delete_ad_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_publish_ads_uses_millisecond_retry_delay_on_retryable_failure(
@@ -327,38 +410,98 @@ class TestKleinanzeigenBotPublishAdsBasics:
             sleep_mock.assert_awaited_once_with(2_000)
 
     @pytest.mark.asyncio
-    async def test_publish_ads_does_not_retry_when_submission_state_is_uncertain(
-        self,
-        test_bot:KleinanzeigenBot,
-        base_ad_config:dict[str, Any],
-        mock_page:MagicMock,
+    @pytest.mark.parametrize(("first_uncertain", "second_idless", "second_listed", "timing"), [
+        (True, True, True, "AFTER_PUBLISH"),
+        (True, False, True, "AFTER_PUBLISH"),
+        (False, True, True, "AFTER_PUBLISH"),
+        (True, False, False, "BEFORE_PUBLISH"),
+        (True, False, False, "AFTER_PUBLISH"),
+    ], ids = ["uncertain-then-idless", "uncertain-then-direct", "confirmed-then-idless", "foreign-original-before", "foreign-original-after"])
+    async def test_batch_recovery_does_not_misattribute_an_uncertain_same_title_submission(
+        self, test_bot:KleinanzeigenBot, base_ad_config:dict[str, Any], tmp_path:Path, *,
+        first_uncertain:bool, second_idless:bool, second_listed:bool,
+        timing:Literal["BEFORE_PUBLISH", "AFTER_PUBLISH"],
     ) -> None:
-        """Post-submit uncertainty must fail closed and skip retries."""
-        test_bot.page = mock_page
-        test_bot.keep_old_ads = True
+        """Keep uncertain originals intact, but still allow attributable later publications."""
+        test_bot.config.publishing.delete_old_ads = timing
+        test_bot.keep_old_ads = False
+        title = "Same title"
+        ad_cfgs:list[tuple[str, Ad, dict[str, Any]]] = []
+        original_bytes:dict[int, bytes] = {}
+        for old_id in (101, 102):
+            _, ad_cfg, original = build_update_ad(base_ad_config, old_id, title)
+            filepath = tmp_path / f"ad_{old_id}.yaml"
+            dicts.save_dict(filepath, original)
+            original_bytes[old_id] = await asyncio.to_thread(filepath.read_bytes)
+            ad_cfgs.append((str(filepath), ad_cfg, original))
 
-        ad_cfg = Ad.model_validate(base_ad_config)
-        ad_cfg_orig = copy.deepcopy(base_ad_config)
-        ad_file = "ad.yaml"
+        submitted_count = 0
 
+        async def click_submit(*_args:Any, **_kwargs:Any) -> None:
+            nonlocal submitted_count
+            submitted_count += 1
+            if submitted_count == 1 and first_uncertain:
+                raise PublishSubmissionUncertainError("submission may have succeeded before failure")
+
+        def execute(script:str) -> Any:
+            if script == "document.referrer":
+                return ""
+            if script == "window.location.href":
+                if submitted_count == 1 or not second_idless:
+                    return f"{test_bot.root_url}/p-anzeige-aufgeben-bestaetigung.html?adId={200 + submitted_count}"
+                return f"{test_bot.root_url}/done"
+            if script == page_scripts.call("idless_success_page"):
+                return True
+            return None
+
+        async def inventory(*_args:Any, **_kwargs:Any) -> list[dict[str, Any]]:
+            ads = build_published_ads((101, "active"))
+            if second_listed:
+                ads.extend(build_published_ads((102, "active")))
+            if submitted_count:
+                ads.extend(build_published_ads((201, "active")))
+            # The uncertain first ad appears before the ID-less second ad does.
+            if submitted_count >= 2 and (not first_uncertain or not second_idless):
+                ads.extend(build_published_ads((202, "active")))
+            return [ad | {"title": title} for ad in ads]
+
+        batch_error:AdBatchError | None = None
         with (
-            patch.object(
-                test_bot,
-                "web_request",
-                new_callable = AsyncMock,
-                return_value = {"content": json.dumps({"ads": [], "paging": {"pageNum": 1, "last": 1}})},
-            ),
-            patch(
-                "kleinanzeigen_bot.publishing_workflow.publish_ad",
-                new_callable = AsyncMock,
-                side_effect = PublishSubmissionUncertainError("submission may have succeeded before failure"),
-            ) as publish_mock,
-            patch.object(test_bot, "web_sleep", new_callable = AsyncMock) as sleep_mock,
+            patch("kleinanzeigen_bot.published_ads.fetch_published_ads", new_callable = AsyncMock, side_effect = inventory),
+            patch("kleinanzeigen_bot.publishing_form.fill_ad_form", new_callable = AsyncMock),
+            patch("kleinanzeigen_bot.captcha_flow.check_and_wait_for_captcha", new_callable = AsyncMock),
+            patch("kleinanzeigen_bot.publishing_submission._click_submit_button", new_callable = AsyncMock, side_effect = click_submit),
+            patch("kleinanzeigen_bot.publishing_submission._get_form_validation_errors", new_callable = AsyncMock, return_value = []),
+            patch("kleinanzeigen_bot.publishing_submission._handle_post_submit_prompts", new_callable = AsyncMock),
+            patch("kleinanzeigen_bot.publishing_workflow.check_publishing_result", new_callable = AsyncMock, return_value = True),
+            patch("kleinanzeigen_bot.delete_flow.delete_ad", new_callable = AsyncMock) as delete,
+            patch.object(test_bot, "web_open", new_callable = AsyncMock),
+            patch.object(test_bot, "dismiss_consent_banner", new_callable = AsyncMock),
+            patch.object(test_bot, "web_set_input_value", new_callable = AsyncMock),
+            patch.object(test_bot, "web_execute", new_callable = AsyncMock, side_effect = execute),
+            patch.object(test_bot, "web_await", new_callable = AsyncMock, side_effect = _await_condition),
+            patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
         ):
-            await test_bot.publish_ads([(ad_file, ad_cfg, ad_cfg_orig)])
+            try:
+                await test_bot.publish_ads(ad_cfgs)
+            except AdBatchError as ex:
+                batch_error = ex
 
-            assert publish_mock.await_count == 1
-            sleep_mock.assert_not_awaited()
+        assert submitted_count == 2, "uncertain submissions must not be retried or stop later ads"
+        second_uncertain = first_uncertain and second_idless
+        for old_id, (ad_file, _ad_cfg, original), uncertain in zip((101, 102), ad_cfgs, (first_uncertain, second_uncertain), strict = True):
+            if uncertain:
+                assert await asyncio.to_thread(Path(ad_file).read_bytes) == original_bytes[old_id]
+                assert original["id"] == old_id
+            else:
+                assert dicts.load_dict(ad_file)["id"] == old_id + 100
+                assert original["id"] == old_id + 100
+
+        expected_deletions = [101] if not first_uncertain or timing == "BEFORE_PUBLISH" else []
+        if not second_uncertain and second_listed:
+            expected_deletions.append(102)
+        assert [c.kwargs["ad_cfg"].id for c in delete.await_args_list] == expected_deletions
+        assert (batch_error is not None) == first_uncertain
 
     @pytest.mark.asyncio
     async def test_publish_ads_does_not_retry_on_category_resolution_error(
@@ -388,49 +531,49 @@ class TestKleinanzeigenBotPublishAdsBasics:
             ) as publish_mock,
             patch.object(test_bot, "web_sleep", new_callable = AsyncMock) as sleep_mock,
         ):
-            await test_bot.publish_ads([("ad.yaml", ad_cfg, ad_cfg_orig)])
+            with pytest.raises(AdBatchError, match = "Failed to publish 1 ad"):
+                await test_bot.publish_ads([("ad.yaml", ad_cfg, ad_cfg_orig)])
 
             assert publish_mock.await_count == 1
             sleep_mock.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_publish_ads_reports_form_validation_error_without_retry(
+    @pytest.mark.parametrize("timing", ["BEFORE_PUBLISH", "AFTER_PUBLISH"])
+    @pytest.mark.parametrize(("listed_ids", "expect_delete"), [([42], True), ([7], False)])
+    async def test_delete_old_ad_skips_ids_not_listed_in_account(
         self,
         test_bot:KleinanzeigenBot,
         base_ad_config:dict[str, Any],
-        mock_page:MagicMock,
         caplog:pytest.LogCaptureFixture,
+        timing:str,
+        listed_ids:list[int],
+        *,
+        expect_delete:bool,
     ) -> None:
-        """Form field errors mean nothing was submitted: fail fast and name every field."""
-        test_bot.page = mock_page
-        test_bot.keep_old_ads = True
-
-        ad_cfg = Ad.model_validate(base_ad_config)
-        ad_cfg_orig = copy.deepcopy(base_ad_config)
-        field = "'Gerät & Zubehör': Bitte gib einen Wert ein. [special_attributes key: device_equipment_s]"
+        """An ad ID missing from the account's complete ad list (e.g. ad file moved to another account) is not deleted (#1325)."""
+        test_bot.config.publishing.delete_old_ads = timing  # type: ignore[assignment]
+        ad_cfg = Ad.model_validate(base_ad_config | {"id": 42})
 
         with (
-            patch.object(
-                test_bot,
-                "web_request",
-                new_callable = AsyncMock,
-                return_value = {"content": json.dumps({"ads": [], "paging": {"pageNum": 1, "last": 1}})},
-            ),
-            patch(
-                "kleinanzeigen_bot.publishing_workflow.publish_ad",
-                new_callable = AsyncMock,
-                side_effect = FormValidationError([field]),
-            ) as publish_mock,
-            patch.object(test_bot, "web_sleep", new_callable = AsyncMock) as sleep_mock,
-            caplog.at_level(logging.ERROR),
+            patch("kleinanzeigen_bot.delete_flow.delete_ad", new_callable = AsyncMock) as delete_ad_mock,
+            patch("kleinanzeigen_bot.published_ads.fetch_published_ads", new_callable = AsyncMock,
+                  return_value = [{"id": 43, "state": "active"}]),
+            caplog.at_level("WARNING"),
         ):
-            await test_bot.publish_ads([("ad.yaml", ad_cfg, ad_cfg_orig)])
+            await delete_old_ad_if_needed(
+                test_bot, ad_cfg, [],
+                timing = timing,
+                keep_old_ads = False,
+                config = test_bot.config,
+                root_url = test_bot.root_url,
+                known_published_ad_ids = frozenset(listed_ids),
+                replacement_ad_id = 43,
+            )
 
-        assert publish_mock.await_count == 1
-        sleep_mock.assert_not_awaited()
-        assert "nothing was submitted" in caplog.text
-        assert field in caplog.text
-        assert "submit boundary" not in caplog.text
+        assert delete_ad_mock.await_count == (1 if expect_delete else 0)
+        skipped = any("not listed in this account's ads" in record.getMessage() for record in caplog.records)
+        assert skipped is not expect_delete
+        assert ad_cfg.id == 42
 
     @pytest.mark.asyncio
     async def test_publish_ads_treats_post_publish_persistence_error_as_fail_closed(
@@ -475,7 +618,8 @@ class TestKleinanzeigenBotPublishAdsBasics:
             patch("kleinanzeigen_bot.delete_flow.delete_ad", new_callable = AsyncMock) as delete_ad_mock,
             caplog.at_level("INFO"),
         ):
-            await test_bot.publish_ads([(ad_file, ad_cfg, ad_cfg_orig)])
+            with pytest.raises(AdBatchError, match = "Failed to publish 1 ad"):
+                await test_bot.publish_ads([(ad_file, ad_cfg, ad_cfg_orig)])
 
             assert web_await_mock.await_count == 0
             assert sleep_mock.await_count == 0
@@ -483,7 +627,7 @@ class TestKleinanzeigenBotPublishAdsBasics:
             assert delete_ad_mock.await_count == 0
             capture_mock.assert_awaited_once()
 
-            assert any("DONE: (Re-)published 0 ads (1 failed after retries)" in record.getMessage() for record in caplog.records)
+            assert any("DONE: (Re-)published 0 ads (1 failed)" in record.getMessage() for record in caplog.records)
             assert any("Persistence failed for 'Test Title' after ad submission" in record.getMessage() for record in caplog.records)
             assert any("Ad ID: 12345" in record.getMessage() for record in caplog.records)
 
@@ -560,7 +704,8 @@ class TestKleinanzeigenBotPublishAdsBasics:
             patch("kleinanzeigen_bot.delete_flow.delete_ad", new_callable = AsyncMock) as delete_mock,
             caplog.at_level(logging.INFO),
         ):
-            await test_bot.publish_ads([(ad_file, ad_cfg, ad_cfg_orig)])
+            with pytest.raises(AdBatchError, match = "Failed to publish 1 ad"):
+                await test_bot.publish_ads([(ad_file, ad_cfg, ad_cfg_orig)])
 
             assert fetch_mock.await_count == 2
             publish_mock.assert_not_awaited()
@@ -569,7 +714,7 @@ class TestKleinanzeigenBotPublishAdsBasics:
             delete_mock.assert_not_awaited()
 
             summary = [record for record in caplog.records if "DONE:" in record.getMessage()]
-            assert any("DONE: (Re-)published 0 ads (1 failed after retries)" in record.getMessage() for record in summary)
+            assert any("DONE: (Re-)published 0 ads (1 failed)" in record.getMessage() for record in summary)
 
     @pytest.mark.asyncio
     async def test_publish_ads_keep_old_falls_back_when_strict_recovery_snapshot_fails(
@@ -649,7 +794,8 @@ class TestKleinanzeigenBotPublishAdsBasics:
             patch.object(test_bot, "web_sleep", new_callable = AsyncMock) as sleep_mock,
             patch.object(test_bot, "web_await", new_callable = AsyncMock, return_value = True) as web_await_mock,
         ):
-            await test_bot.update_ads([ad_one, ad_two])
+            with pytest.raises(AdBatchError, match = "Failed to update 1 ad"):
+                await test_bot.update_ads([ad_one, ad_two])
 
             assert publish_mock.await_count == 2
             sleep_mock.assert_not_awaited()
@@ -900,6 +1046,7 @@ class TestKleinanzeigenBotDiagnostics:
         with (
             patch.object(test_bot, "web_request", new_callable = AsyncMock, return_value = ads_response),
             patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock, side_effect = TimeoutError("boom")),
+            pytest.raises(AdBatchError, match = "Failed to publish 1 ad"),
         ):
             await test_bot.publish_ads([(ad_file, ad_cfg, ad_cfg_orig)])
 
@@ -942,6 +1089,7 @@ class TestKleinanzeigenBotDiagnostics:
         with (
             patch.object(test_bot, "web_request", new_callable = AsyncMock, return_value = ads_response),
             patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock, side_effect = TimeoutError("boom")),
+            pytest.raises(AdBatchError, match = "Failed to publish 1 ad"),
         ):
             await test_bot.publish_ads([(ad_file, ad_cfg, ad_cfg_orig)])
 
@@ -979,6 +1127,7 @@ class TestKleinanzeigenBotDiagnostics:
                 return_value = {"content": json.dumps({"ads": [], "paging": {"pageNum": 1, "last": 1}})},
             ),
             patch("kleinanzeigen_bot.publishing_workflow.publish_ad", new_callable = AsyncMock, side_effect = TimeoutError("boom")),
+            pytest.raises(AdBatchError, match = "Failed to publish 1 ad"),
         ):
             await test_bot.publish_ads([(ad_file, ad_cfg, ad_cfg_orig)])
 
@@ -1013,7 +1162,7 @@ class TestPublishAdPostSubmitUncertainty:
         redirect_recovery_side_effect:BaseException | None = None,
         mock_redirect_recovery:bool = True,
         include_success_mocks:bool = False,
-    ) -> Iterator[None]:
+    ) -> Generator[None, None, None]:
         """Mock all post-submit publish_ad dependencies for confirmation fallback tests.
 
         Parameters
@@ -1024,6 +1173,27 @@ class TestPublishAdPostSubmitUncertainty:
             include_success_mocks: If True, also mock dicts.save_dict (for success-path tests).
         """
         test_bot.page = mock_page
+        scripted_responses = iter(web_execute_side_effect) if web_execute_side_effect is not None else None
+
+        def execute(script:str) -> Any:
+            """Keep final-click responses separate from confirmation and referrer values."""
+            if script == publishing_submission._submit_button_script("inspect"):
+                return "submit"
+            if script == publishing_submission._submit_button_script("submit"):
+                return True
+            if script == "({pageType: window.pageType, referrer: document.referrer})" or script == page_scripts.call("idless_success_page"):
+                return None
+            if script in {"document.referrer", "window.location.href", "[...document.querySelectorAll('script')].map(s => s.textContent).join('\\n')"}:
+                return next(scripted_responses) if scripted_responses is not None else None
+            return None
+
+        async def await_condition(condition:Any, **_:Any) -> Any:
+            result = await condition()
+            if not result:
+                if web_await_side_effect is not None:
+                    raise web_await_side_effect
+                raise TimeoutError("confirmation not observed")
+            return result
 
         common_patches:list[Any] = [
             patch("kleinanzeigen_bot.publishing_workflow.open_ad_for_edit", new_callable = AsyncMock),
@@ -1038,13 +1208,13 @@ class TestPublishAdPostSubmitUncertainty:
             patch.object(test_bot, "web_probe", new_callable = AsyncMock, return_value = None),
             patch.object(test_bot, "web_click", new_callable = AsyncMock),
             patch.object(test_bot, "web_check", new_callable = AsyncMock, return_value = False),
-            patch.object(test_bot, "web_execute", new_callable = AsyncMock, side_effect = web_execute_side_effect),
+            patch.object(test_bot, "web_execute", new_callable = AsyncMock, side_effect = execute),
             patch.object(test_bot, "web_find", new_callable = AsyncMock),
             patch.object(test_bot, "web_find_all", new_callable = AsyncMock, return_value = []),
             patch.object(test_bot, "_web_find_all_once", new_callable = AsyncMock, return_value = []),
             patch.object(
                 test_bot, "web_await", new_callable = AsyncMock,
-                side_effect = [True, web_await_side_effect] if web_await_side_effect is not None else None,
+                side_effect = await_condition,
             ),
             patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
         ]
@@ -1127,7 +1297,7 @@ class TestPublishAdPostSubmitUncertainty:
                 test_bot,
                 mock_page,
                 web_await_side_effect = TimeoutError("confirmation timeout"),
-                web_execute_side_effect = [stale_confirmation_url, stale_confirmation_url, "var x = 42;"],
+                web_execute_side_effect = [stale_confirmation_url, "https://www.kleinanzeigen.de/edit", stale_confirmation_url, "var x = 42;"],
                 mock_redirect_recovery = False,
             ),
             patch("kleinanzeigen_bot.publishing_persistence.persist_published_ad") as mock_persist,
@@ -1139,26 +1309,26 @@ class TestPublishAdPostSubmitUncertainty:
         assert ad_cfg_orig["id"] is None
 
     @pytest.mark.asyncio
-    async def test_publish_ad_confirmation_fallback_when_redirect_happens_after_url_poll(
+    async def test_publish_ad_retains_confirmation_when_redirect_happens_after_url_poll(
         self,
         test_bot:KleinanzeigenBot,
         base_ad_config:dict[str, Any],
         mock_page:MagicMock,
     ) -> None:
-        """When the confirmation URL was observed by polling but the page redirected before extraction, the fallback should recover the ad ID."""
+        """Persist the ID observed during polling even if the next URL read would redirect."""
         ad_cfg, ad_cfg_orig = self._build_publish_ad_cfg(base_ad_config)
-
-        # web_await succeeds (confirmation URL was seen during polling), but the page
-        # redirects before submit_and_confirm_ad can extract the URL, causing IndexError
-        # in the extraction which falls into the except block and triggers the fallback.
+        expected_hash = AdPartial.model_validate(ad_cfg_orig).update_content_hash().content_hash
         with self._mock_post_submit_dependencies(
             test_bot, mock_page,
-            redirect_recovery_return = 55667788,
+            web_execute_side_effect = ["", "https://www.kleinanzeigen.de/p-anzeige-aufgeben-bestaetigung.html?adId=55667788"],
             include_success_mocks = True,
-        ):
+        ), patch("kleinanzeigen_bot.publishing_submission._try_recover_ad_id_from_redirect", new_callable = AsyncMock) as recovery:
             await test_bot.publish_ad("ad.yaml", ad_cfg, ad_cfg_orig, [], AdUpdateStrategy.MODIFY)
 
         assert ad_cfg_orig["id"] == 55667788
+        assert ad_cfg_orig["updated_on"]
+        assert ad_cfg_orig["content_hash"] == expected_hash
+        recovery.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_publish_ad_confirmation_fallback_from_tracking_raises_uncertain_when_not_found(
@@ -1237,7 +1407,7 @@ class TestWantedShippingSelection:
                 return test_bot.page.url
             # _click_submit_button uses JS to find and click the <button>;
             # return True so the click is considered successful.
-            if "querySelectorAll('button')" in script:
+            if script in {publishing_submission._submit_button_script("inspect"), publishing_submission._submit_button_script("submit")}:
                 return True
             return None
 
@@ -1256,7 +1426,7 @@ class TestWantedShippingSelection:
             patch.object(test_bot, "_web_find_all_once", new_callable = AsyncMock, return_value = []),
             patch.object(test_bot, "web_scroll_page_down", new_callable = AsyncMock),
             patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
-            patch.object(test_bot, "web_await", new_callable = AsyncMock, return_value = True),
+            patch.object(test_bot, "web_await", new_callable = AsyncMock, side_effect = _await_condition),
             patch.object(test_bot, "web_execute", side_effect = execute_side_effect),
             patch.object(test_bot, "web_check", new_callable = AsyncMock),
             patch.object(test_bot, "web_click", new_callable = AsyncMock),
@@ -1305,15 +1475,16 @@ class TestAutoPriceReductionDispatch:
         mock_response = {"statusCode": 200, "statusMessage": "OK", "content": "{}"}
 
         async def mock_web_execute_price_reduction(script:str) -> Any:
+            """Return explicit button acknowledgement and stable confirmation data."""
+            if script == publishing_submission._submit_button_script("inspect"):
+                return "submit"
+            if script == publishing_submission._submit_button_script("submit"):
+                return True
             if "window.location.href" in script:
                 return "https://www.kleinanzeigen.de/p-anzeige-aufgeben-bestaetigung.html?adId=12345"
             return mock_response
 
         async def mock_web_probe(selector_type:Any, selector_value:str, **_kwargs:Any) -> Any:
-            if selector_value == "ad-category-path":
-                marker = MagicMock()
-                marker.apply = AsyncMock(return_value = "")
-                return marker
             return None
 
         with (
@@ -1326,7 +1497,7 @@ class TestAutoPriceReductionDispatch:
             patch.object(test_bot, "web_open", new_callable = AsyncMock),
             patch.object(test_bot, "web_select", new_callable = AsyncMock),
             patch.object(test_bot, "web_check", new_callable = AsyncMock, return_value = False),
-            patch.object(test_bot, "web_await", new_callable = AsyncMock),
+            patch.object(test_bot, "web_await", new_callable = AsyncMock, side_effect = _await_condition),
             patch.object(test_bot, "web_sleep", new_callable = AsyncMock),
             patch.object(test_bot, "web_execute", side_effect = mock_web_execute_price_reduction),
             patch.object(test_bot, "web_request", new_callable = AsyncMock, return_value = mock_response),
@@ -1436,12 +1607,15 @@ class TestAutoPriceReductionDispatch:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("found_page", [1, 2, 11, None])
 async def test_open_ad_for_edit_uses_overview_clicks(test_bot:KleinanzeigenBot, found_page:int | None) -> None:
-    """Find the exact edit link across pages without opening an edit deeplink."""
+    """When the direct edit link shows no form, find the exact edit link across the overview pages."""
     edit_link = MagicMock()
     edit_link.click = AsyncMock()
     page = 0
 
     async def probe(selector_type:Any, selector_value:str, **_kwargs:Any) -> Any:
+        if selector_type == By.ID:
+            assert selector_value == "ad-title"
+            return None  # the site refused the direct link
         assert selector_value == 'a[href="/p-anzeige-bearbeiten.html?adId=12345"]'
         return edit_link if page == found_page else None
 
@@ -1454,10 +1628,19 @@ async def test_open_ad_for_edit_uses_overview_clicks(test_bot:KleinanzeigenBot, 
                 return True
         return False
 
+    steps:list[str] = []
+
+    async def reset() -> None:
+        steps.append("reset")
+
+    async def click(*_args:Any, **_kwargs:Any) -> None:
+        steps.append("click")
+
     with (
         patch.object(test_bot, "web_open", new_callable = AsyncMock) as open_mock,
         patch.object(test_bot, "dismiss_consent_banner", new_callable = AsyncMock),
-        patch.object(test_bot, "web_click", new_callable = AsyncMock) as click_mock,
+        patch.object(test_bot, "reset_ad_overview_state", side_effect = reset),
+        patch.object(test_bot, "web_click", new_callable = AsyncMock, side_effect = click) as click_mock,
         patch.object(test_bot, "web_probe", new_callable = AsyncMock, side_effect = probe),
         patch.object(test_bot, "navigate_paginated_ad_overview", new_callable = AsyncMock, side_effect = navigate),
     ):
@@ -1467,9 +1650,87 @@ async def test_open_ad_for_edit_uses_overview_clicks(test_bot:KleinanzeigenBot, 
         else:
             await open_ad_for_edit(test_bot, root_url = test_bot.root_url, ad_id = 12345, max_pages = 11)
 
-    open_mock.assert_awaited_once_with(test_bot.root_url, reload_if_already_open = True)
+    assert open_mock.await_args_list == [
+        call(f"{test_bot.root_url}/p-anzeige-bearbeiten.html?adId=12345", reload_if_already_open = True),
+        call(test_bot.root_url, reload_if_already_open = True),
+    ]
+    # the stored overview page and search must be gone before the navigation click opens it (#1302)
+    assert steps == ["reset", "click", "click"]
     assert click_mock.await_args_list == [
         call(By.ID, "nav-menu-item-my-ads"),
         call(By.CSS_SELECTOR, '#nav-sub-menu a[href="/m-meine-anzeigen.html"]'),
     ]
     assert edit_link.click.await_count == (0 if found_page is None else 1)
+
+
+@pytest.mark.asyncio
+async def test_open_ad_for_edit_falls_back_when_the_direct_link_times_out(test_bot:KleinanzeigenBot) -> None:
+    """A TimeoutError on the direct edit link is treated as 'form not shown', so the overview fallback still runs."""
+    async def timed_out_open(url:str, **_kwargs:Any) -> None:
+        if "p-anzeige-bearbeiten" in url:
+            raise TimeoutError
+
+    with (
+        patch.object(test_bot, "web_open", new_callable = AsyncMock, side_effect = timed_out_open) as open_mock,
+        patch.object(test_bot, "dismiss_consent_banner", new_callable = AsyncMock),
+        patch.object(test_bot, "reset_ad_overview_state", new_callable = AsyncMock) as reset_mock,
+        patch.object(test_bot, "web_click", new_callable = AsyncMock) as click_mock,
+        patch.object(test_bot, "web_probe", new_callable = AsyncMock, return_value = MagicMock()) as probe_mock,
+        patch.object(test_bot, "navigate_paginated_ad_overview", new_callable = AsyncMock, return_value = True) as navigate_mock,
+    ):
+        await open_ad_for_edit(test_bot, root_url = test_bot.root_url, ad_id = 12345, max_pages = 11)
+
+    open_mock.assert_awaited_with(test_bot.root_url, reload_if_already_open = True)
+    probe_mock.assert_not_awaited()
+    reset_mock.assert_awaited_once()
+    click_mock.assert_awaited()
+    navigate_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_open_ad_for_edit_uses_the_direct_link_when_the_form_shows(test_bot:KleinanzeigenBot) -> None:
+    """The edit form reached by its link needs no walk through the ad overview."""
+    with (
+        patch.object(test_bot, "web_open", new_callable = AsyncMock) as open_mock,
+        patch.object(test_bot, "dismiss_consent_banner", new_callable = AsyncMock),
+        patch.object(test_bot, "reset_ad_overview_state", new_callable = AsyncMock) as reset_mock,
+        patch.object(test_bot, "web_click", new_callable = AsyncMock) as click_mock,
+        patch.object(test_bot, "web_probe", new_callable = AsyncMock, return_value = MagicMock()) as probe_mock,
+        patch.object(test_bot, "navigate_paginated_ad_overview", new_callable = AsyncMock) as navigate_mock,
+    ):
+        await open_ad_for_edit(test_bot, root_url = test_bot.root_url, ad_id = 12345, max_pages = 11)
+
+    open_mock.assert_awaited_once_with(f"{test_bot.root_url}/p-anzeige-bearbeiten.html?adId=12345", reload_if_already_open = True)
+    probe_mock.assert_awaited_once_with(By.ID, "ad-title", timeout = test_bot.timeout("quick_dom"))
+    reset_mock.assert_not_awaited()
+    click_mock.assert_not_awaited()
+    navigate_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("package_selection", ["BASIS", "MANUAL"])
+async def test_publish_ad_passes_configured_package_selection(
+    test_bot:KleinanzeigenBot, base_ad_config:dict[str, Any], package_selection:Literal["BASIS", "MANUAL"], tmp_path:Path,
+) -> None:
+    """The publishing config reaches the submission boundary for new ads."""
+    test_bot.config.publishing.package_selection = package_selection
+    ad_cfg = Ad.model_validate(base_ad_config | {"id": None})
+    ad_cfg_orig = ad_cfg.model_dump()
+    ad_file = str(tmp_path / "ad.yaml")
+    with (
+        patch.object(test_bot, "web_open", new_callable = AsyncMock),
+        patch.object(test_bot, "dismiss_consent_banner", new_callable = AsyncMock),
+        patch("kleinanzeigen_bot.price_reduction.apply_auto_price_reduction"),
+        patch("kleinanzeigen_bot.publishing_form.fill_ad_form", new_callable = AsyncMock),
+        patch("kleinanzeigen_bot.publishing_submission.submit_and_confirm_ad", new_callable = AsyncMock,
+              return_value = 12345) as submit,
+        patch("kleinanzeigen_bot.publishing_persistence.persist_published_ad"),
+    ):
+        await test_bot.publish_ad(
+            ad_file, ad_cfg, ad_cfg_orig, [], AdUpdateStrategy.REPLACE,
+        )
+    submit.assert_awaited_once_with(
+        test_bot, ad_file, ad_cfg, AdUpdateStrategy.REPLACE,
+        captcha_config = test_bot.config.captcha, root_url = test_bot.root_url,
+        known_published_ad_ids = None, package_selection = package_selection,
+    )

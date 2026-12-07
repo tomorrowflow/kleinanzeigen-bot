@@ -158,7 +158,7 @@ download:
   # if true, rename existing folders without titles to include titles (default: false)
   rename_existing_folders: false
 
-  # if true, preserves local-only settings (auto_price_reduction, republication_interval, repost_count, price_reduction_count) when re-downloading an already saved ad. Useful for picking up live changes without losing local configuration.
+  # if true, preserves local-only settings (auto_price_reduction, republication_interval, repost_count, price_reduction_count, and the sync-status fields online_state and expires_on) when re-downloading an already saved ad. Useful for picking up live changes without losing local configuration.
   preserve_local_settings: true
 
 # ################################################################################
@@ -173,6 +173,12 @@ messages:
 
 # ################################################################################
 publishing:
+
+  # how to handle a recognized package-selection step during publishing. MANUAL (default when omitted) waits for the user to choose a package and publish in the browser. Explicitly configure BASIS to automatically select the verified free Basis package and submit the ad
+  # Examples (choose one):
+  #   • MANUAL
+  #   • BASIS
+  package_selection: MANUAL
 
   # when to delete old versions of republished ads
   # Examples (choose one):
@@ -214,7 +220,7 @@ deleting:
 # Browser configuration
 browser:
 
-  # additional Chromium command line switches (optional). Leave as [] for default behavior. See https://peter.sh/experiments/chromium-command-line-switches/ Common: --headless (no GUI), --disable-dev-shm-usage (Docker fix), --user-data-dir=/path
+  # additional Chromium command line switches (optional). Leave as [] for default behavior. See https://peter.sh/experiments/chromium-command-line-switches/ Common: --headless (no GUI), --disable-dev-shm-usage (Docker fix), --user-data-dir=/path. Note: a --window-size below 768 pixels width makes kleinanzeigen.de serve its mobile layout, in which the page header is not rendered and header-dependent navigation can time out
   # Example usage:
   #   arguments:
   #     - "--headless"
@@ -238,7 +244,7 @@ browser:
   # open browser in private/incognito mode (recommended to avoid cookie conflicts)
   use_private_window: true
 
-  # custom browser profile directory (optional). Leave empty for auto-configured default
+  # custom browser profile directory (optional). Leave empty to use a workspace-local profile (portable mode: .temp/browser-profile beside the config file); a session kept in another profile is then not reused, so the bot logs in again on every run
   user_data_dir: ''
 
   # browser profile name (optional). Leave empty for default profile
@@ -380,7 +386,7 @@ humanization:
   # pick a random window size from viewport_sizes after page open using available screen metrics (ignored if --window-size is set manually)
   randomize_viewport: true
 
-  # whitelist of WxH desktop window sizes to randomly choose from when randomize_viewport is enabled
+  # whitelist of WxH desktop window sizes to randomly choose from when randomize_viewport is enabled. Entries narrower than 768 pixels trigger the mobile layout of kleinanzeigen.de; the randomization never reduces a wider entry below that. When no entry fits the available screen the resize is skipped and the window keeps its initial size, which on small displays can be below the breakpoint
   # Example usage:
   #   viewport_sizes:
   #     - "1920x1080"

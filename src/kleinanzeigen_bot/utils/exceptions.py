@@ -16,6 +16,10 @@ class CaptchaEncountered(KleinanzeigenBotError):
         self.restart_delay = restart_delay
 
 
+class ManualPackageSelectionRequiredError(KleinanzeigenBotError):
+    """Package selection requires an interactive session before the final submission."""
+
+
 class PublishSubmissionUncertainError(KleinanzeigenBotError):
     """Raised when publish submission may have reached the server state boundary."""
 
@@ -23,17 +27,12 @@ class PublishSubmissionUncertainError(KleinanzeigenBotError):
         super().__init__(reason)
 
 
-class FormValidationError(KleinanzeigenBotError):
-    """Raised when the ad form rejected the submit and stayed open with field errors.
+class AdFormValidationError(KleinanzeigenBotError):
+    """The ad form rejected submission and displayed field validation errors."""
 
-    The site validated the form client-side and never sent it, so nothing was
-    published or modified. Retrying with the same ad config fails the same way:
-    the user must fix the reported fields in the ad YAML.
-    """
 
-    def __init__(self, fields:list[str]) -> None:
-        super().__init__("; ".join(fields))
-        self.fields = fields
+class AdBatchError(KleinanzeigenBotError):
+    """One or more ads failed after the rest of the publish/update batch completed."""
 
 
 class CategoryResolutionError(KleinanzeigenBotError):
@@ -47,3 +46,7 @@ class CategoryResolutionError(KleinanzeigenBotError):
 
     def __init__(self, reason:str) -> None:
         super().__init__(reason)
+
+
+class PageScriptError(KleinanzeigenBotError):
+    """Raised when a JavaScript function run in the page throws an exception."""

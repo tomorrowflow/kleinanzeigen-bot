@@ -12,16 +12,19 @@ browser imports.  The module owns:
 - ad model validation and default application
 - category alias resolution
 - image globbing and validation
+- image content fingerprinting
 - content-hash comparison and persistence
 
 Orchestration entry point: :func:`load_ads`.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 from datetime import datetime  # noqa: TC003 — used in runtime type narrowing via _misc.now()
 from gettext import gettext as _
-from typing import Any, Final
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final
 
 from wcmatch import glob
 
@@ -35,6 +38,9 @@ from .utils import misc as _misc
 from .utils.files import abspath
 from .utils.i18n import pluralize
 from .utils.misc import ensure
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 LOG:Final[_loggers.Logger] = _loggers.get_logger(__name__)
 
@@ -208,25 +214,13 @@ def check_ad_changed(
 def resolve_ad_category(ad_cfg:Ad, categories:dict[str, str]) -> None:
     """Resolve *ad_cfg.category* alias to a numeric category ID in-place.
 
-    When the exact alias is unknown but contains ``>``, falls back to the
-    parent category if that parent is a known alias.
+    An unknown alias is left untouched; the publishing form resolves it from the site's category data
+    (or falls back to the parent alias).
     """
     if not ad_cfg.category:
         return
 
     resolved_category_id = categories.get(ad_cfg.category)
-    if not resolved_category_id and ">" in ad_cfg.category:
-        # this maps actually to the sonstiges/weiteres sub-category
-        parent_category = ad_cfg.category.rpartition(">")[0].strip()
-        resolved_category_id = categories.get(parent_category)
-        if resolved_category_id:
-            LOG.warning(
-                "Category [%s] unknown. Using category [%s] with ID [%s] instead.",
-                ad_cfg.category,
-                parent_category,
-                resolved_category_id,
-            )
-
     if resolved_category_id:
         ad_cfg.category = resolved_category_id
 
@@ -267,6 +261,29 @@ def resolve_ad_images(ad_file:str, image_patterns:list[str]) -> list[str]:
         _("No images found for given file patterns %s at %s") % (image_patterns, ad_dir),
     )
     return list(dict.fromkeys(images))
+
+
+def compute_images_hash(images:Sequence[str] | None) -> str | None:
+    """Return a SHA-256 fingerprint over the content of *images* in order.
+
+    Only file contents and their order are hashed, not the paths: renaming or
+    moving a file keeps the fingerprint, while replacing a file's content,
+    reordering, adding, or removing images changes it.
+
+    Returns ``None`` when there are no images or any file cannot be read, so
+    callers treat the image state as unknown.
+    """
+    if not images:
+        return None
+
+    digest = hashlib.sha256()
+    try:
+        for image in images:
+            with Path(image).open("rb") as image_file:
+                digest.update(hashlib.file_digest(image_file, "sha256").digest())
+    except OSError:
+        return None
+    return digest.hexdigest()
 
 
 # --------------------------------------------------------------------------- #
@@ -382,6 +399,9 @@ def load_ad_configs(
     return result
 
 
+_ONLINE_AD_COMMANDS = frozenset({"delete", "extend", "reserve", "activate"})
+
+
 def load_ads(
     *,
     config_file_path:str,
@@ -421,9 +441,11 @@ def load_ads(
     ads:list[tuple[str, Ad, dict[str, Any]]] = []
     for ad_file, ad_file_relative, ad_cfg, ad_cfg_orig in loaded:
 
-        # Inactive check runs before numeric ID filtering — an inactive ad
-        # with a matching numeric ID will still be skipped.
-        if ignore_inactive and not ad_cfg.active:
+        # Keywords never select inactive ads. Commands acting on already-online ads
+        # (delete, extend, reserve, activate) honour explicitly named IDs regardless
+        # of ``active``; for publish/update, ``active: false`` still wins.
+        explicit_id_overrides = ids is not None and command in _ONLINE_AD_COMMANDS
+        if ignore_inactive and not ad_cfg.active and not explicit_id_overrides:
             LOG.info(" -> SKIPPED: inactive ad [%s]", ad_file_relative)
             continue
 

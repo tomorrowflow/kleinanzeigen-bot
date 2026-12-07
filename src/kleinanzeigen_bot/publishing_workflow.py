@@ -15,7 +15,7 @@ captcha mechanics (:mod:`captcha_flow`), submit/confirm/ad-id recovery
 
 import asyncio
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from gettext import gettext as _
 from typing import Any, Final
 
@@ -32,7 +32,14 @@ from .model.ad_model import Ad, AdUpdateStrategy
 from .model.config_model import Config
 from .published_ads import PublishedAd, PublishedAdsFetchIncompleteError, ad_matches_id
 from .utils import loggers as _loggers
-from .utils.exceptions import CategoryResolutionError, FormValidationError, PublishSubmissionUncertainError
+from .utils.exceptions import (
+    AdBatchError,
+    AdFormValidationError,
+    CategoryResolutionError,
+    ManualPackageSelectionRequiredError,
+    PageScriptError,
+    PublishSubmissionUncertainError,
+)
 from .utils.i18n import pluralize
 from .utils.web_scraping_mixin import By, Is, WebScrapingMixin
 
@@ -52,9 +59,21 @@ class PostPublishPersistenceError(RuntimeError):
 
 
 async def open_ad_for_edit(web:WebScrapingMixin, *, root_url:str, ad_id:int | None, max_pages:int = 10) -> None:
-    """Reach the edit form through site navigation, preserving its session context."""
+    """Open the edit form by its link; if the site does not show it, reach it through the site navigation
+    (home → Meins → Meine Anzeigen → edit), which preserves the session context."""
+    if ad_id is not None:
+        try:
+            await web.web_open(f"{root_url}/p-anzeige-bearbeiten.html?adId={ad_id}", reload_if_already_open = True)
+            await web.dismiss_consent_banner()
+            if await web.web_probe(By.ID, "ad-title", timeout = web.timeout("quick_dom")) is not None:
+                LOG.info("Opened edit form for ad %s directly", ad_id)
+                return
+        except TimeoutError:
+            LOG.info("Edit form for ad %s not shown on its direct link; using the ad overview", ad_id)
     await web.web_open(root_url, reload_if_already_open = True)
     await web.dismiss_consent_banner()
+    # otherwise the overview reopens on the page and search left by the previous ad
+    await web.reset_ad_overview_state()
     await web.web_click(By.ID, "nav-menu-item-my-ads")
     await web.web_click(By.CSS_SELECTOR, '#nav-sub-menu a[href="/m-meine-anzeigen.html"]')
 
@@ -87,18 +106,40 @@ async def delete_old_ad_if_needed(  # noqa: SLF001 — accessed by bot seam via 
     keep_old_ads:bool,
     config:Config,
     root_url:str,
+    known_published_ad_ids:Collection[int] | None = None,
+    replacement_ad_id:int | None = None,
 ) -> None:
     """Delete an old ad before or after (re-)publishing, depending on config.
 
     Skips deletion when *keep_old_ads* is True or when the configured
     ``delete_old_ads`` timing does not match *timing*.
 
-    In ``AFTER_PUBLISH`` mode, title-based deletion is always disabled to
-    avoid accidentally removing the newly published ad.
+    Also skips deletion when *known_published_ad_ids* (a complete snapshot of
+    the logged-in account's ads) does not contain the ad's ID, e.g. after the
+    ad file was moved to another account. The server rejects such deletes.
+
+    In ``AFTER_PUBLISH`` mode, deletion requires a distinct replacement ID
+    confirmed active in the seller inventory. Title-based deletion is disabled.
     """
     if keep_old_ads:
         return
     if config.publishing.delete_old_ads != timing:
+        return
+    if ad_cfg.id is not None and known_published_ad_ids is not None and ad_cfg.id not in known_published_ad_ids:
+        LOG.warning(
+            "Skipping deletion of old ad %s for '%s': it is not listed in this account's ads.",
+            ad_cfg.id, ad_cfg.title,
+        )
+        return
+    if (
+        timing == "AFTER_PUBLISH"
+        and ad_cfg.id is not None
+        and not await _replacement_is_active(web, root_url, old_id = ad_cfg.id, new_id = replacement_ad_id)
+    ):
+        LOG.warning(
+            "Keeping old ad %s for '%s': replacement ad %s is not confirmed active.",
+            ad_cfg.id, ad_cfg.title, replacement_ad_id,
+        )
         return
     delete_old_ads_by_title = (
         config.publishing.delete_old_ads_by_title
@@ -110,6 +151,26 @@ async def delete_old_ad_if_needed(  # noqa: SLF001 — accessed by bot seam via 
         published_ads_list = published_ads_list,
         delete_old_ads_by_title = delete_old_ads_by_title,
     )
+
+
+async def _replacement_is_active(
+    web:WebScrapingMixin,
+    root_url:str,
+    *,
+    old_id:int,
+    new_id:int | None,
+) -> bool:
+    """Require positive seller inventory evidence before deleting the original."""
+    if new_id is None or new_id == old_id:
+        return False
+    try:
+        async with asyncio.timeout(web.effective_timeout("page_load")):
+            ads = await published_ads.fetch_published_ads(web, root_url, strict = True, stop_after_ad_id = new_id)
+    except (PublishedAdsFetchIncompleteError, TimeoutError, ProtocolException, PageScriptError, AssertionError):
+        # web_request uses ensure() (AssertionError) for unexpected HTTP statuses; keep the original on fetch failure.
+        return False
+    matches = [ad for ad in ads if ad_matches_id(ad, new_id)]
+    return len(matches) == 1 and matches[0].get("state") == "active"
 
 
 async def publish_ad(
@@ -125,6 +186,7 @@ async def publish_ad(
     keep_old_ads:bool,
     config_file_path:str,
     known_published_ad_ids:frozenset[int] | None = None,
+    allow_inventory_recovery:bool = True,
 ) -> int:
     """Publish or update an ad on Kleinanzeigen.
 
@@ -145,6 +207,8 @@ async def publish_ad(
         known_published_ad_ids: IDs from a complete pre-submit snapshot. ``None``
             disables ID-less publish recovery because ownership cannot be
             established safely.
+        allow_inventory_recovery: Whether the baseline can still attribute a new ID to
+            this submission. Disabling recovery does not weaken deletion guards.
 
     Returns:
         The resolved ID of the published or updated ad.
@@ -158,6 +222,7 @@ async def publish_ad(
             keep_old_ads = keep_old_ads,
             config = config,
             root_url = root_url,
+            known_published_ad_ids = known_published_ad_ids,
         )
 
         # Apply auto price reduction in REPLACE mode (republish flow)
@@ -200,7 +265,8 @@ async def publish_ad(
         web, ad_file, ad_cfg, mode,
         captcha_config = config.captcha,
         root_url = root_url,
-        known_published_ad_ids = known_published_ad_ids,
+        package_selection = config.publishing.package_selection,
+        known_published_ad_ids = known_published_ad_ids if allow_inventory_recovery else None,
     )
 
     try:
@@ -217,6 +283,61 @@ async def publish_ad(
         raise PostPublishPersistenceError(ad_id = ad_id, ad_title = ad_cfg.title, original = ex) from ex
 
     return ad_id
+
+
+async def save_ad_draft(web:WebScrapingMixin, ad_file:str, ad_cfg:Ad, *, root_url:str, config:Config) -> None:
+    """Fill the ad creation form and save it as a Kleinanzeigen draft instead of publishing it.
+
+    Unlike :func:`publish_ad`, this never deletes old ads, applies no price reduction
+    and persists nothing to the ad YAML: a draft has no public ad ID, so a later
+    ``publish`` still treats the ad as new.
+    """
+    LOG.info("Saving draft for ad '%s'...", ad_cfg.title)
+    await web.web_open(f"{root_url}/p-anzeige-aufgeben-schritt2.html", reload_if_already_open = True)
+    await web.dismiss_consent_banner()
+    await _publishing_form.fill_ad_form(web, ad_file, ad_cfg, AdUpdateStrategy.REPLACE, ad_defaults = config.ad_defaults)
+    await _publishing_submission.submit_draft(web, ad_cfg, captcha_config = config.captcha)
+
+
+async def save_ad_drafts(
+    web:WebScrapingMixin,
+    ad_cfgs:list[tuple[str, Ad, dict[str, Any]]],
+    *,
+    root_url:str,
+    config:Config,
+) -> None:
+    """Save new ads as drafts, one attempt each.
+
+    There is deliberately no retry: after the click, a retry would create a duplicate draft.
+    Ads that already have an ID are skipped, because a draft is always a new ad.
+    """
+    saved = 0
+    failed = 0
+    for idx, (ad_file, ad_cfg, _ad_cfg_orig) in enumerate(ad_cfgs, start = 1):
+        LOG.info("Processing %s/%s: '%s' from [%s]...", idx, len(ad_cfgs), ad_cfg.title, ad_file)
+        if ad_cfg.id is not None:
+            LOG.info(" -> SKIPPED: drafts are only created for new ads, '%s' already has an id", ad_cfg.title)
+            continue
+        try:
+            await save_ad_draft(web, ad_file, ad_cfg, root_url = root_url, config = config)
+        except PublishSubmissionUncertainError as ex:
+            failed += 1
+            LOG.error("Draft for '%s' may have been saved (%s). Check your drafts before retrying.", ad_cfg.title, ex)
+        except (TimeoutError, ProtocolException, AdFormValidationError) as ex:
+            failed += 1
+            LOG.error("Could not save draft for '%s': %s", ad_cfg.title, ex)
+        else:
+            saved += 1
+            LOG.info(" -> SUCCESS: draft saved for '%s'", ad_cfg.title)
+
+    LOG.info("############################################")
+    if failed:
+        LOG.info("DONE: saved %s (%s failed)", pluralize("draft", saved), failed)
+    else:
+        LOG.info("DONE: saved %s", pluralize("draft", saved))
+    LOG.info("############################################")
+    if failed:
+        raise AdBatchError(_("Failed to save %s") % pluralize("draft", failed))
 
 
 async def _fetch_published_ads_for_publish(
@@ -265,23 +386,6 @@ async def _fetch_published_ads_for_publish(
     return published_ads_list, strict_published_ads_list, require_strict_fetch
 
 
-def _log_configuration_error(title:str, ex:CategoryResolutionError | FormValidationError) -> None:
-    """Report an ad config problem the site rejected as a definite, non-retryable failure."""
-    if isinstance(ex, CategoryResolutionError):
-        LOG.error(
-            "Category resolution failed for '%s': %s. Skipping ad (configuration error, no retry).",
-            title, ex,
-        )
-        return
-    LOG.error(
-        "Form rejected '%s' with %s field error(s); nothing was submitted. "
-        "Fix the ad file and run again. Skipping ad (configuration error, no retry).",
-        title, len(ex.fields),
-    )
-    for field in ex.fields:
-        LOG.error(" -> form field error %s", field)
-
-
 def _published_ad_ids(ads:list[PublishedAd]) -> set[int]:
     """Return parseable IDs from a complete published-ad snapshot."""
     result:set[int] = set()
@@ -314,6 +418,8 @@ async def _confirm_published_and_cleanup(
     root_url:str,
     config:Config,
     keep_old_ads:bool,
+    known_published_ad_ids:set[int] | None,
+    replacement_ad_id:int,
 ) -> None:
     """Wait for the publish confirmation, then delete the old ad version if configured."""
     try:
@@ -334,7 +440,40 @@ async def _confirm_published_and_cleanup(
         keep_old_ads = keep_old_ads,
         config = config,
         root_url = root_url,
+        known_published_ad_ids = known_published_ad_ids,
+        replacement_ad_id = replacement_ad_id,
     )
+
+
+def _report_batch_result(mode:AdUpdateStrategy, succeeded:int, failed:int) -> None:
+    """Log the completed batch and propagate failures to the CLI exit handler."""
+    LOG.info("############################################")
+    if mode == AdUpdateStrategy.MODIFY:
+        if failed:
+            LOG.info("DONE: updated %s (%s failed)", pluralize("ad", succeeded), failed)
+        else:
+            LOG.info("DONE: updated %s", pluralize("ad", succeeded))
+    elif failed:
+        LOG.info("DONE: (Re-)published %s (%s failed)", pluralize("ad", succeeded), failed)
+    else:
+        LOG.info("DONE: (Re-)published %s", pluralize("ad", succeeded))
+    LOG.info("############################################")
+    if failed:
+        if mode == AdUpdateStrategy.MODIFY:
+            raise AdBatchError(_("Failed to update %s") % pluralize("ad", failed))
+        raise AdBatchError(_("Failed to publish %s") % pluralize("ad", failed))
+
+
+def _report_required_action(ad_title:str, exc:AdFormValidationError | ManualPackageSelectionRequiredError) -> None:
+    """Explain the corrective action for a deterministic failure before final submission."""
+    if isinstance(exc, ManualPackageSelectionRequiredError):
+        LOG.error(
+            "Manual package selection required for '%s': %s. Run in an interactive terminal "
+            "or explicitly configure publishing.package_selection: BASIS.",
+            ad_title, exc,
+        )
+    else:
+        LOG.error("Form rejected for '%s': %s. Correct the ad configuration before retrying.", ad_title, exc)
 
 
 async def publish_ads(
@@ -361,8 +500,7 @@ async def publish_ads(
         config_file_path: Path to the config file (for relative path
             resolution).
     """
-    count = 0
-    failed_count = 0
+    count = failed_count = 0
     max_retries = SUBMISSION_MAX_RETRIES
     attempted_any = False
     published_ads_list, strict_published_ads_list, require_strict_fetch = await _fetch_published_ads_for_publish(
@@ -377,6 +515,7 @@ async def publish_ads(
         if strict_published_ads_list is not None
         else None
     )
+    allow_inventory_recovery = True
 
     for idx, (ad_file, ad_cfg, ad_cfg_orig) in enumerate(ad_cfgs, start = 1):
         LOG.info("Processing %s/%s: '%s' from [%s]...", idx, len(ad_cfgs), ad_cfg.title, ad_file)
@@ -405,7 +544,7 @@ async def publish_ads(
             await _pause_between_ads(web, config)
         attempted_any = True
         count += 1
-        success = False
+        resolved_ad_id:int | None = None
         baseline_price = ad_cfg.price
         baseline_price_reduction_count = ad_cfg.price_reduction_count
 
@@ -426,25 +565,36 @@ async def publish_ads(
                         if known_published_ad_ids is not None
                         else None
                     ),
+                    allow_inventory_recovery = allow_inventory_recovery,
                 )
                 if known_published_ad_ids is not None and isinstance(resolved_ad_id, int):
                     known_published_ad_ids.add(resolved_ad_id)
-                success = True
                 break  # Publish succeeded, exit retry loop
             except asyncio.CancelledError:
                 raise  # Respect task cancellation
-            except (CategoryResolutionError, FormValidationError) as ex:
+            except CategoryResolutionError as ex:
                 if capture_diagnostics:
                     await capture_diagnostics(ad_cfg, ad_cfg_orig, ad_file, attempt, ex)
-                _log_configuration_error(ad_cfg.title, ex)
+                LOG.error(
+                    "Category resolution failed for '%s': %s. Skipping ad (configuration error, no retry).",
+                    ad_cfg.title, ex,
+                )
+                failed_count += 1
+                break
+            except (AdFormValidationError, ManualPackageSelectionRequiredError) as ex:
+                if capture_diagnostics:
+                    await capture_diagnostics(ad_cfg, ad_cfg_orig, ad_file, attempt, ex)
+                _report_required_action(ad_cfg.title, ex)
                 failed_count += 1
                 break
             except PublishSubmissionUncertainError as ex:
+                # Its unknown ID may appear later and be mistaken for another submission.
+                allow_inventory_recovery = False
                 if capture_diagnostics:
                     await capture_diagnostics(ad_cfg, ad_cfg_orig, ad_file, attempt, ex)
                 LOG.warning(
                     "Attempt %s/%s for '%s' reached submit boundary but failed: %s. "
-                    "Not retrying to prevent duplicate listings.",
+                    "Not retrying to prevent duplicate listings. Inventory-based ID recovery is disabled for the remaining batch.",
                     attempt, max_retries, ad_cfg.title, ex,
                 )
                 LOG.warning(
@@ -489,21 +639,14 @@ async def publish_ads(
                 await web.web_sleep(2_000)  # Wait before retry
 
         # Check publishing result separately (no retry - ad is already submitted)
-        if success:
+        if resolved_ad_id is not None:
             await _confirm_published_and_cleanup(
                 web, ad_cfg, published_ads_for_matching,
                 root_url = root_url, config = config, keep_old_ads = keep_old_ads,
+                known_published_ad_ids = known_published_ad_ids, replacement_ad_id = resolved_ad_id,
             )
 
-    LOG.info("############################################")
-    if failed_count > 0:
-        LOG.info(
-            "DONE: (Re-)published %s (%s failed after retries)",
-            pluralize("ad", count - failed_count), failed_count,
-        )
-    else:
-        LOG.info("DONE: (Re-)published %s", pluralize("ad", count))
-    LOG.info("############################################")
+    _report_batch_result(AdUpdateStrategy.REPLACE, count - failed_count, failed_count)
 
 
 async def update_ads(
@@ -580,6 +723,12 @@ async def update_ads(
                 break
             except asyncio.CancelledError:
                 raise
+            except (AdFormValidationError, ManualPackageSelectionRequiredError) as ex:
+                if capture_diagnostics:
+                    await capture_diagnostics(ad_cfg, ad_cfg_orig, ad_file, attempt, ex)
+                _report_required_action(ad_cfg.title, ex)
+                failed_count += 1
+                break
             except PublishSubmissionUncertainError as ex:
                 if capture_diagnostics:
                     await capture_diagnostics(ad_cfg, ad_cfg_orig, ad_file, attempt, ex)
@@ -605,10 +754,13 @@ async def update_ads(
                 )
                 failed_count += 1
                 break
-            except (CategoryResolutionError, FormValidationError) as ex:
+            except CategoryResolutionError as ex:
                 if capture_diagnostics:
                     await capture_diagnostics(ad_cfg, ad_cfg_orig, ad_file, attempt, ex)
-                _log_configuration_error(ad_cfg.title, ex)
+                LOG.error(
+                    "Category resolution failed for '%s': %s. Skipping ad (configuration error, no retry).",
+                    ad_cfg.title, ex,
+                )
                 failed_count += 1
                 break
             except (TimeoutError, ProtocolException) as ex:
@@ -641,12 +793,4 @@ async def update_ads(
                     ad_cfg.title,
                 )
 
-    LOG.info("############################################")
-    if failed_count > 0:
-        LOG.info(
-            "DONE: updated %s (%s failed after retries)",
-            pluralize("ad", count - failed_count), failed_count,
-        )
-    else:
-        LOG.info("DONE: updated %s", pluralize("ad", count))
-    LOG.info("############################################")
+    _report_batch_result(AdUpdateStrategy.MODIFY, count - failed_count, failed_count)

@@ -9,7 +9,7 @@ from typing import Any, Final, cast, overload
 from urllib.parse import urlparse
 
 import nodriver, psutil  # isort: skip
-from nodriver.cdp import browser as cdp_browser, input_ as cdp_input  # isort: skip
+from nodriver.cdp import browser as cdp_browser, dom as cdp_dom, input_ as cdp_input, runtime as cdp_runtime  # isort: skip
 from typing import TYPE_CHECKING, TypeGuard
 
 from nodriver.core.browser import Browser
@@ -18,10 +18,11 @@ from nodriver.core.connection import ProtocolException
 from nodriver.core.element import Element
 from nodriver.core.tab import Tab as Page
 
+from kleinanzeigen_bot import ad_overview
 from kleinanzeigen_bot.model.config_model import Config as BotConfig
 from kleinanzeigen_bot.model.config_model import HumanizationConfig, TimeoutConfig
 
-from . import files, loggers, net, xdg_paths
+from . import files, loggers, net, page_scripts, xdg_paths
 from .browser_diagnostics import _is_linux_container_without_sys_ptrace, _run_browser_diagnostics
 from .browser_runtime_config import BrowserConfig
 from .chrome_version_detector import (
@@ -29,7 +30,8 @@ from .chrome_version_detector import (
     detect_chrome_version_from_binary,
     detect_chrome_version_from_remote_debugging,
 )
-from .misc import T, ensure
+from .exceptions import PageScriptError
+from .misc import T, ensure, truncate_for_log
 
 if TYPE_CHECKING:
     from nodriver.cdp.runtime import RemoteObject
@@ -52,6 +54,15 @@ _BROWSER_PROCESS_KILL_TIMEOUT_SECONDS:Final[float] = 2.0
 # available screen area so the window never exceeds what the display can show.
 _VIEWPORT_JITTER_W:Final[int] = 24
 _VIEWPORT_JITTER_H:Final[int] = 16
+
+# Below this width kleinanzeigen.de hides the desktop <header> (Tailwind `md:block`),
+# which holds the logged-in marker and the nav entries used by login_flow.py.
+# Measured against the live site; it is the only breakpoint affecting bot selectors.
+MIN_VIEWPORT_WIDTH:Final[int] = 768
+
+# The desktop header is a fixed 970px wide, so below this it overflows the viewport.
+# Only used to suggest a comfortable window size, not to warn.
+RECOMMENDED_VIEWPORT_WIDTH:Final[int] = 1024
 
 
 def _resolve_user_data_dir_paths(arg_value:str, config_value:str) -> tuple[Any, Any]:
@@ -92,6 +103,7 @@ __all__ = [
 ]
 
 LOG:Final[loggers.Logger] = loggers.get_logger(__name__)
+_MAX_OVERVIEW_PAGES:Final[int] = 200  # 25 ads per page
 
 # see https://api.jquery.com/category/selectors/
 METACHAR_ESCAPER:Final[dict[int, str]] = str.maketrans({ch: f"\\{ch}" for ch in "!\"#$%&'()*+,./:;<=>?@[\\]^`{|}~"})
@@ -292,12 +304,16 @@ def _jitter_viewport(base_w:int, base_h:int, avail_w:int, avail_h:int) -> tuple[
     """Apply bounded jitter around a base viewport size.
 
     The random offset is clamped so the final window never exceeds the
-    available screen dimensions or drops below 1×1 CSS pixel.
+    available screen dimensions or drops below 1×1 CSS pixel. A base width that
+    clears ``MIN_VIEWPORT_WIDTH`` is never jittered below it, so a configured
+    size does not randomly land in the mobile layout.
 
     Returns ``(jittered_w, jittered_h)``.
     """
     min_w = max(1, base_w - _VIEWPORT_JITTER_W)
     max_w = min(avail_w, base_w + _VIEWPORT_JITTER_W)
+    if base_w >= MIN_VIEWPORT_WIDTH:
+        min_w = min(max(min_w, MIN_VIEWPORT_WIDTH), max_w)
     min_h = max(1, base_h - _VIEWPORT_JITTER_H)
     max_h = min(avail_h, base_h + _VIEWPORT_JITTER_H)
     return _rng.randint(min_w, max_w), _rng.randint(min_h, max_h)
@@ -310,6 +326,7 @@ class WebScrapingMixin:  # noqa: PLR0904
         self.page:Page = None  # pyright: ignore[reportAttributeAccessIssue]
         self._browser_session_is_remote:bool = False
         self._viewport_resize_attempted:bool = False
+        self._viewport_width_warning_emitted:bool = False
         self._default_timeout_config:TimeoutConfig | None = None
         self._default_humanization_config:HumanizationConfig | None = None
         self.config:BotConfig = cast(BotConfig, None)
@@ -504,9 +521,14 @@ class WebScrapingMixin:  # noqa: PLR0904
         timeout:int | float | None = None,
         key:str = "default",
         description:str | None = None,
+        fallback_to_text_content:bool = False,
     ) -> tuple[str, int]:
         """
         Return visible text from the first selector that resolves from a selector group.
+
+        With ``fallback_to_text_content`` the DOM ``textContent`` (see :meth:`extract_text_content`)
+        is returned whenever the selection-based visible text is empty, e.g. because the matched
+        element sits in a subtree that is not rendered (``display: none``).
         """
         element, matched_index = await self.web_find_first_available(
             selectors,
@@ -516,28 +538,29 @@ class WebScrapingMixin:  # noqa: PLR0904
             description = description,
         )
         text = await self.extract_visible_text(element)
+        if not text and fallback_to_text_content:
+            text = await self.extract_text_content(element)
         return text, matched_index
+
+    async def extract_text_content(self, element:Element) -> str:
+        """Return the DOM text of an element regardless of its rendering state.
+
+        Unlike :meth:`extract_visible_text` this reads ``textContent``, so text inside
+        ``display: none`` subtrees is returned as well. Selection-based extraction yields an
+        empty string there.
+        """
+        return str(await self.web_apply(element, 'function (elem) { return (elem.textContent || "").trim() }'))
 
     async def extract_visible_text(self, element:Element) -> str:
         """Return visible text for a DOM element using user-selection extraction."""
         return str(
-            await element.apply("""
-            function (elem) {
-                let sel = window.getSelection()
-                sel.removeAllRanges()
-                let range = document.createRange()
-                range.selectNode(elem)
-                sel.addRange(range)
-                let visibleText = sel.toString().trim()
-                sel.removeAllRanges()
-                return visibleText
-            }
-        """)
+            await self.web_apply(element, page_scripts.function("visible_text"))
         )
 
     async def create_browser_session(self) -> None:
         LOG.info("Creating Browser session...")
         self._viewport_resize_attempted = False
+        self._viewport_width_warning_emitted = False
         self._browser_session_is_remote = False
 
         if self.browser_config.binary_location:
@@ -794,6 +817,51 @@ class WebScrapingMixin:  # noqa: PLR0904
 
         await self._apply_viewport_size(selected_viewport_size)
 
+    async def _effective_viewport_width(self) -> int | None:
+        """Return the width CSS media queries evaluate against, or ``None`` if undeterminable."""
+        if not self.page:
+            return None
+        try:
+            width = await self.web_execute("window.innerWidth")
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug("Could not determine effective viewport width: %s", exc)
+            return None
+        if isinstance(width, bool) or not isinstance(width, (int, float)) or not math.isfinite(width):
+            return None
+        return int(width) if width > 0 else None
+
+    async def _warn_if_viewport_too_narrow(self) -> None:
+        """Warn once per session when the viewport is too narrow for the desktop layout.
+
+        Deliberately a warning, not an abort: only header-dependent login detection breaks
+        below the threshold, ad pages and the Auth0 login page are width-invariant.
+        """
+        if self._viewport_width_warning_emitted or not self.page:
+            return
+
+        if not self._is_kleinanzeigen_page(getattr(self.page, "url", None)):
+            return
+
+        width = await self._effective_viewport_width()
+        if width is None or width >= MIN_VIEWPORT_WIDTH:
+            return
+
+        self._viewport_width_warning_emitted = True
+        LOG.warning(
+            "Browser viewport is only %d pixels wide; kleinanzeigen.de serves its mobile layout below %d pixels.",
+            width,
+            MIN_VIEWPORT_WIDTH,
+        )
+        LOG.warning(
+            "In the mobile layout the page header is not rendered; elements inside it are still found but cannot be clicked,"
+            " which can make the login navigation time out."
+        )
+        LOG.warning("Possible remedies:")
+        LOG.warning("1. Browser window of at least %d pixels width (recommended: %d or more)", MIN_VIEWPORT_WIDTH, RECOMMENDED_VIEWPORT_WIDTH)
+        LOG.warning("2. Explicit size via browser.arguments, e.g. --window-size=%d,1080", RECOMMENDED_VIEWPORT_WIDTH)
+        LOG.warning("3. Entries in humanization.viewport_sizes of at least %d pixels width", MIN_VIEWPORT_WIDTH)
+        LOG.warning("4. Larger display geometry for headless/Xvfb/VNC setups, e.g. Xvnc -geometry %dx1080", RECOMMENDED_VIEWPORT_WIDTH)
+
     def _build_new_browser_launch_args(self) -> tuple[list[str], str | None]:
         """Build browser launch arguments and extract user_data_dir from custom args.
 
@@ -956,6 +1024,8 @@ class WebScrapingMixin:  # noqa: PLR0904
         # schedules this cleanup without awaiting it, which can leave pending tasks behind.
         cancelled_during_aclose = False
         try:
+            if isinstance(browser_process, asyncio.subprocess.Process):
+                await self._quit_browser_gracefully(browser, browser_process)
             await browser.aclose()
         except asyncio.CancelledError:
             cancelled_during_aclose = True
@@ -976,6 +1046,18 @@ class WebScrapingMixin:  # noqa: PLR0904
                     self._kill_orphaned_browser_children(browser_pid)
                 finally:
                     self.browser = None  # pyright: ignore[reportAttributeAccessIssue]
+
+    async def _quit_browser_gracefully(self, browser:Browser, browser_process:asyncio.subprocess.Process) -> None:
+        """Let a self-started browser quit on its own, so it can flush cookies and the profile to disk.
+
+        ``Browser.stop()`` terminates it with SIGTERM, which can lose a login completed moments before.
+        """
+        try:
+            async with asyncio.timeout(_BROWSER_PROCESS_EXIT_TIMEOUT_SECONDS):
+                await browser.send(cdp_browser.close())
+        except Exception as exc:  # noqa: BLE001 - best effort: the connection ends together with the browser
+            LOG.debug("Browser.close did not complete cleanly: %s", exc)
+        await self._wait_for_browser_process_exit(browser_process)
 
     async def _wait_for_browser_process_exit(self, browser_process:asyncio.subprocess.Process) -> None:
         loop = asyncio.get_running_loop()
@@ -1198,16 +1280,7 @@ class WebScrapingMixin:  # noqa: PLR0904
         async def is_displayed(elem:Element) -> bool:
             return cast(
                 bool,
-                await elem.apply("""
-                function (element) {
-                    var style = window.getComputedStyle(element);
-                    return style.display !== 'none'
-                        && style.visibility !== 'hidden'
-                        && style.opacity !== '0'
-                        && element.offsetWidth > 0
-                        && element.offsetHeight > 0
-                }
-            """),
+                await self.web_apply(elem, page_scripts.function("is_displayed")),
             )
 
         elem:Element = await self.web_find(selector_type, selector_value, timeout = timeout)
@@ -1224,16 +1297,7 @@ class WebScrapingMixin:  # noqa: PLR0904
             case Is.SELECTED:
                 return cast(
                     bool,
-                    await elem.apply("""
-                    function (element) {
-                        if (element.tagName.toLowerCase() === 'input') {
-                            if (element.type === 'checkbox' || element.type === 'radio') {
-                                return element.checked
-                            }
-                        }
-                        return false
-                    }
-                """),
+                    await self.web_apply(elem, page_scripts.function("is_selected")),
                 )
         raise AssertionError(_("Unsupported attribute: %s") % attr)
 
@@ -1248,6 +1312,32 @@ class WebScrapingMixin:  # noqa: PLR0904
         await elem.click()
         await self.web_sleep()
         return elem
+
+    async def web_apply(self, element:Element, js_function:str) -> Any:
+        """
+        Calls a JavaScript function with the element as its argument and returns its value.
+
+        Use this instead of ``Element.apply``: nodriver hands back ``None`` when the script
+        throws, so a failing script looks like a successful one.
+
+        :param js_function: function expression that receives the element
+        :return: The function's return value as a regular Python object
+        :raises PageScriptError: if the script threw an exception
+        """
+        tab = element.tab
+        remote_object = await tab.send(cdp_dom.resolve_node(backend_node_id = element.backend_node_id))
+        result, exception_details = await tab.send(cdp_runtime.call_function_on(
+            js_function,
+            object_id = remote_object.object_id,
+            arguments = [cdp_runtime.CallArgument(object_id = remote_object.object_id)],
+            return_by_value = True,
+            user_gesture = True,
+        ))
+        if exception_details is not None:
+            thrown = exception_details.exception
+            reason = thrown.description if thrown is not None and thrown.description else exception_details.text
+            raise PageScriptError(_("Script in the page failed: %s") % reason)
+        return result.value
 
     async def web_execute(self, jscode:str) -> Any:
         """
@@ -1284,31 +1374,31 @@ class WebScrapingMixin:  # noqa: PLR0904
                 LOG.debug("Failed to extract value from RemoteObject: %s", e)
                 return result
 
-        # debug log the jscode but avoid excessive debug logging of window.scrollTo calls
+        # debug log the jscode but avoid excessive debug logging of window.scrollTo calls;
+        # scripts and results are capped because page data (e.g. Astro props) can be huge
         _prev_jscode:str = getattr(self.__class__.web_execute, "_prev_jscode", "")
         if not (jscode == _prev_jscode or (jscode.startswith("window.scrollTo") and _prev_jscode.startswith("window.scrollTo"))):
-            LOG.debug("web_execute(`%s`) = `%s`", jscode, result)
+            LOG.debug("web_execute(`%s`) = `%s`", truncate_for_log(jscode), truncate_for_log(result))
         self.__class__.web_execute._prev_jscode = jscode  # type: ignore[attr-defined]  # noqa: SLF001 Private member accessed
 
         return result
 
+    async def page_layout_summary(self) -> dict[str, Any]:
+        """Return layout hints of the current page for troubleshooting; never raises.
+
+        ``astro_islands > 0`` identifies the redesigned (Astro) layout, ``category_ids`` lists the
+        category links currently offered, ``inner_width`` reveals hidden ``md:block`` headers.
+        """
+        try:
+            result = await self.web_execute(page_scripts.call("page_layout_summary"))
+        except Exception as ex:  # noqa: BLE001 diagnostics must never break the workflow
+            return {"unavailable": str(ex)}
+        return {"url": self.page.url, **result} if isinstance(result, dict) else {"url": self.page.url, "raw": result}
+
     async def web_set_input_value(self, element_id:str, value:str) -> None:
         """Sets a framework-controlled input value using the native DOM setter to trigger onChange."""
         await self.web_find(By.ID, element_id)  # raises TimeoutError if element is absent
-        js_element_id = json.dumps(element_id)
-        js_value = json.dumps(value)
-        result = await self.web_execute(
-            f"(function(id,v){{"
-            "var el=document.getElementById(id);"
-            "if(!el)return false;"
-            "var tag=el.tagName.toLowerCase();"
-            "var proto=tag==='textarea'?window.HTMLTextAreaElement:window.HTMLInputElement;"
-            "var setter=Object.getOwnPropertyDescriptor(proto.prototype,'value').set;"
-            "setter.call(el,v);"
-            "el.dispatchEvent(new Event('input',{bubbles:true}));"
-            "el.dispatchEvent(new Event('change',{bubbles:true}));"
-            f"}})({js_element_id},{js_value})"
-        )
+        result = await self.web_execute(page_scripts.call("set_input_value", element_id, value))
         if result is False:
             raise TimeoutError(
                 _("web_set_input_value: element '%(id)s' not found in DOM (TOCTOU race)") % {"id": element_id}
@@ -1603,6 +1693,7 @@ class WebScrapingMixin:  # noqa: PLR0904
         )
 
         await self._resize_viewport_after_open()
+        await self._warn_if_viewport_too_narrow()
 
     async def web_text(self, selector_type:By, selector_value:str, *, parent:Element | None = None, timeout:int | float | None = None) -> str:
         element = await self.web_find(selector_type, selector_value, parent = parent, timeout = timeout)
@@ -1645,7 +1736,7 @@ class WebScrapingMixin:  # noqa: PLR0904
         page_action:Callable[[int], Awaitable[bool]],
         page_url:str = "https://www.kleinanzeigen.de/m-meine-anzeigen.html",
         *,
-        max_pages:int = 10,
+        max_pages:int = _MAX_OVERVIEW_PAGES,
         open_page:bool = True,
     ) -> bool:
         """
@@ -1657,8 +1748,9 @@ class WebScrapingMixin:  # noqa: PLR0904
         Args:
             page_action: Async callable that receives current_page number and returns True if action succeeded/should stop
             page_url: URL of the paginated overview page (default: kleinanzeigen ad management page)
-            max_pages: Maximum number of pages to navigate (safety limit)
-            open_page: Open page_url first; False preserves an overview reached through site navigation
+            max_pages: Safety limit against a next button that never gets disabled; high enough for any real ad count
+            open_page: Open page_url first, pinned to its first, unfiltered page; False preserves an
+                overview reached through site navigation
 
         Returns:
             True if page_action returned True on any page, False otherwise
@@ -1675,7 +1767,7 @@ class WebScrapingMixin:  # noqa: PLR0904
         """
         if open_page:
             try:
-                await self.web_open(page_url)
+                await self.web_open(ad_overview.first_page_url(page_url))
             except TimeoutError:
                 LOG.warning("Failed to open ad overview page at %s: timeout", page_url)
                 return False
@@ -1747,6 +1839,8 @@ class WebScrapingMixin:  # noqa: PLR0904
             except TimeoutError:
                 LOG.info("No pagination controls found. Assuming last page.")
                 break
+        else:
+            LOG.warning("Stopped after %s ad overview pages (safety limit); further pages were not processed.", max_pages)
 
         return False
 
@@ -1760,27 +1854,7 @@ class WebScrapingMixin:  # noqa: PLR0904
     ) -> Any:
         method = method.upper()
         LOG.debug(" -> HTTP %s [%s]...", method, url)
-        # json.dumps produces an escaped, ASCII-safe JS string literal, so a body
-        # containing quotes, newlines or umlauts cannot break out of the snippet.
-        body_js = f"body: {json.dumps(body)}," if body is not None else ""
-        response = await self.web_execute(f"""
-            fetch("{url}", {{
-                method: "{method}",
-                redirect: "follow",
-                {body_js}
-                headers: {headers or {}}
-            }})
-            .then(response => response.text().then(responseText => {{
-                headers = {{}};
-                response.headers.forEach((v, k) => headers[k] = v);
-                return {{
-                    statusCode: response.status,
-                    statusMessage: response.statusText,
-                    headers: headers,
-                    content: responseText
-                }}
-            }}))
-        """)
+        response = await self.web_execute(page_scripts.call("web_request", url, method, headers or {}, body))
         if isinstance(valid_response_codes, int):
             valid_response_codes = [valid_response_codes]
         # web_execute may return a CDP ExceptionDetails (or None) instead of the
@@ -1835,36 +1909,8 @@ class WebScrapingMixin:  # noqa: PLR0904
         )
         elem = await self.web_find(selector_type, selector_value, timeout = timeout)
 
-        js_value = json.dumps(selected_value)  # safe escaping for JS
         try:
-            await elem.apply(f"""
-                function (element) {{
-                    const wanted = String({js_value});
-
-                    // 1) Try by value
-                    for (let i = 0; i < element.options.length; i++) {{
-                        if (element.options[i].value === wanted) {{
-                            element.selectedIndex = i;
-                            element.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                            return;
-                        }}
-                    }}
-
-                    // 2) Fallback by displayed text (trimmed)
-                    const needle = wanted.trim();
-                    for (let i = 0; i < element.options.length; i++) {{
-                        const opt = element.options[i];
-                        const shown = (opt.label ?? opt.text ?? opt.textContent ?? '').trim();
-                        if (shown === needle) {{
-                            element.selectedIndex = i;
-                            element.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                            return;
-                        }}
-                    }}
-
-                    throw new Error("Option not found by value or displayed text: " + wanted);
-                }}
-            """)
+            await self.web_apply(elem, page_scripts.function("select_option", selected_value))
         except Exception as ex:
             # Normalize selection failures to TimeoutError
             raise TimeoutError(_("Option not found by value or displayed text: %s") % selected_value) from ex
@@ -1916,50 +1962,18 @@ class WebScrapingMixin:  # noqa: PLR0904
                 # Verify the selection matches the intended value (case-insensitive, whitespace-normalized).
                 # Collapse consecutive whitespace to match the dropdown path's normalize() behavior.
                 expected_str = " ".join(search_value.split()).lower()
-                actual_value = " ".join(str(await input_field.apply("(elem) => (elem.value || '').trim()") or "").split()).lower()
+                actual_value = " ".join(str(await self.web_apply(input_field, "(elem) => (elem.value || '').trim()") or "").split()).lower()
                 if actual_value != expected_str:
                     raise TimeoutError(
                         _("Combobox selected '%(actual)s' instead of '%(expected)s'") % {"actual": actual_value, "expected": expected_str}
                     ) from None
                 return input_field
 
-        js_value = json.dumps(search_value)  # safe escaping for JS
-
         # This selects the correct <li> by visible text inside the dropdown. It includes normalization, i.e. trimming
         # leading/trailing spaces, collapsing multiple spaces, and converting underscores to spaces for matching.
         # Hyphens are preserved since they can be legitimate characters in brand names.
         # Matching is done case-insensitive.
-        ok = await dropdown_elem.apply(f"""
-        function (element) {{
-          const selected = String({js_value});
-          const normalize = s => (s ?? '').replace(/_+/g, ' ').replace(/\\s+/g, ' ').trim().toLowerCase();
-          // Normalize whitespace and convert to lowercase for comparison
-
-          // Get all <li> elements inside the dropdown
-          const items = element.querySelectorAll(':scope > li[role="option"], :scope > li');
-
-          for (const li of items) {{
-            // The visible label is typically inside the last <span>
-            const labelEl = li.querySelector(':scope > span:last-of-type');
-            const label = normalize(labelEl ? labelEl.textContent : li.textContent);
-
-            // Compare normalized lowercase values
-            if (label === normalize(selected)) {{
-              // Scroll to make sure the element is visible
-              try {{
-                li.scrollIntoView({{block: 'nearest'}});
-              }} catch (e) {{}}
-
-              // Click the matched element
-              li.click();
-              return true;
-            }}
-          }}
-
-          // Return false if no matching item was found
-          return false;
-        }}
-        """)
+        ok = await self.web_apply(dropdown_elem, page_scripts.function("select_combobox_item", search_value))
 
         if not ok:
             LOG.warning("No matching option found in listbox for combobox '%s'. Falling back to ArrowDown + Enter.", selected_value)
@@ -1969,7 +1983,7 @@ class WebScrapingMixin:  # noqa: PLR0904
             # Verify the selection matches the intended value (case-insensitive, whitespace-normalized).
             # Collapse consecutive whitespace to match the dropdown path's normalize() behavior.
             expected_str = " ".join(search_value.split()).lower()
-            actual_value = " ".join(str(await input_field.apply("(elem) => (elem.value || '').trim()") or "").split()).lower()
+            actual_value = " ".join(str(await self.web_apply(input_field, "(elem) => (elem.value || '').trim()") or "").split()).lower()
             if actual_value != expected_str:
                 raise TimeoutError(_("Combobox selected '%(actual)s' instead of '%(expected)s'") % {"actual": actual_value, "expected": expected_str})
             LOG.info("Combobox fallback verified: '%s' confirmed.", actual_value)
@@ -2014,20 +2028,7 @@ class WebScrapingMixin:  # noqa: PLR0904
         listbox_id = f"{elem_id}-menu"
         listbox = await self.web_find(By.ID, listbox_id, timeout = timeout)
 
-        js_value = json.dumps(selected_value)
-        ok = await listbox.apply(f"""(function(element) {{
-            const normalize = s => (s ?? '').replace(/\\s+/g, ' ').trim().toLowerCase();
-            const needle = normalize({js_value});
-            const items = element.querySelectorAll('[role="option"]');
-            for (const li of items) {{
-                if (normalize(li.textContent) === needle) {{
-                    try {{ li.scrollIntoView({{block: 'nearest'}}); }} catch (e) {{}}
-                    li.click();
-                    return true;
-                }}
-            }}
-            return false;
-        }})""")
+        ok = await self.web_apply(listbox, page_scripts.function("select_listbox_option", selected_value))
 
         if not ok:
             raise TimeoutError(_("Option '%(value)s' not found in button combobox '%(id)s'") % {"value": selected_value, "id": elem_id})
@@ -2051,14 +2052,31 @@ class WebScrapingMixin:  # noqa: PLR0904
         else:
             LOG.debug("Consent banner not present; continuing without dismissal")
 
-    async def _find_associated_button_combobox(self, *, hidden_input_name:str) -> str | None:  # pragma: no cover — browser JS helper
+    async def reset_ad_overview_state(self) -> None:
+        """Drop the ad overview's stored page and search before reaching it through site navigation.
+
+        The overview restores these parameters from ``sessionStorage`` (``queryParams``) when its
+        URL lacks them (issue #1302), and a navigation click cannot set them in the URL. Must run
+        on the overview's origin; a missing or unreadable entry is left untouched. Best effort: on a
+        timeout the navigation continues as before, with whatever state the page has stored.
+        """
+        try:
+            removed = await self.web_execute(
+                page_scripts.call("reset_ad_overview_state", list(ad_overview.UNFILTERED_FIRST_PAGE_PARAMS))
+            )
+        except TimeoutError as ex:
+            LOG.warning("Could not reset the stored ad overview page and search: %s", ex)
+            return
+        if removed:
+            LOG.debug("Reset stored ad overview parameters: %s", removed)
+
+    async def _find_associated_button_combobox(self, *, hidden_input_name:str) -> str | None:
         """Locate a ``<button role="combobox">`` by walking from its backing hidden input.
 
-        The interesting logic (DOM queries, ``getElementById``, ancestor walk)
-        lives in the inline JavaScript and requires a live browser session for
-        meaningful coverage.  The Python wrapper (``json.dumps``, ``isinstance``
-        check, return) is trivial boilerplate.  Integration-level routing is
-        tested in ``test_init.py`` via the ``_set_special_attributes`` dispatch.
+        The DOM logic lives in ``resources/js/find_associated_button_combobox.js``
+        and is tested in the browser (``tests/integration/test_web_scraping_mixin_dom.py``).
+        Integration-level routing is tested in ``test_init.py`` via the
+        ``_set_special_attributes`` dispatch.
 
         Anchors to the specific hidden input identified by *hidden_input_name*
         (e.g. ``attributeMap[baby_kinderkleidung.groesse]``), derives the
@@ -2070,33 +2088,10 @@ class WebScrapingMixin:  # noqa: PLR0904
             hidden ``<input>``.
         :returns: The button's ``id`` attribute, or ``None`` if not found.
         """
-        js_hidden_name = json.dumps(hidden_input_name)  # pragma: no cover — browser JS helper
-        result = await self.web_execute(f"""(function() {{
-    const name = {js_hidden_name};
-
-    // Find the specific hidden input by exact name.
-    const inp = document.querySelector("input[type='hidden'][name=" + JSON.stringify(name) + "]");
-    if (!inp) return null;
-
-    // Derive expected button ID from attributeMap[VALUE].
-    const match = name.match(/^attributeMap\\[(.+)\\]$/);
-    if (match) {{
-        const btn = document.getElementById(match[1]);
-        if (btn && btn.getAttribute('role') === 'combobox' && btn.tagName === 'BUTTON') return match[1];
-    }}
-
-    // Walk up the DOM tree to find a button[role="combobox"].
-    let parent = inp.parentElement;
-    for (let i = 0; i < 8 && parent; i++, parent = parent.parentElement) {{
-        const btn = parent.querySelector('button[role="combobox"]');
-        if (btn && btn.id) return btn.id;
-    }}
-
-    return null;
-}})()""")  # pragma: no cover — browser JS helper
-        if isinstance(result, str) and result:  # pragma: no cover — browser JS helper
-            return result  # pragma: no cover — browser JS helper
-        return None  # pragma: no cover — browser JS helper
+        result = await self.web_execute(page_scripts.call("find_associated_button_combobox", hidden_input_name))
+        if isinstance(result, str) and result:
+            return result
+        return None
 
     async def _clear_input(self, input_field:Element) -> None:
         """Clear an input field by selecting all text via ``elem.select()`` and deleting it via CDP Backspace.
@@ -2111,7 +2106,7 @@ class WebScrapingMixin:  # noqa: PLR0904
         directly (even with dispatched ``input``/``change`` events), because frameworks can
         intercept and revert programmatic value mutations.
         """
-        await input_field.apply("(elem) => { elem.focus(); elem.select(); }")
+        await self.web_apply(input_field, "(elem) => { elem.focus(); elem.select(); }")
         await self.web_sleep(min_ms = 50, max_ms = 100)
         tab = input_field._tab  # noqa: SLF001 – nodriver Element exposes its CDP tab via _tab
         await tab.send(cdp_input.dispatch_key_event("keyDown", key = "Backspace", code = "Backspace"))
@@ -2126,7 +2121,7 @@ class WebScrapingMixin:  # noqa: PLR0904
 
         tab = input_field._tab  # noqa: SLF001 – nodriver Element exposes its CDP tab via _tab
         # Ensure the field is focused
-        await input_field.apply("(elem) => elem.focus()")
+        await self.web_apply(input_field, "(elem) => elem.focus()")
         await self.web_sleep(min_ms = 300, max_ms = 600)
         # ArrowDown to highlight the first autocomplete suggestion
         await tab.send(cdp_input.dispatch_key_event("keyDown", key = "ArrowDown", code = "ArrowDown"))

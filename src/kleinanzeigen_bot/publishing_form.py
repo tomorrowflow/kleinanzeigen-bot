@@ -4,12 +4,14 @@
 
 """Publishing form sections."""
 
+import asyncio
 import json
 import re
 from collections.abc import Mapping, Sequence
 from gettext import gettext as _
 from typing import Any, Final, cast
 
+from . import category_picker
 from .ad_description import get_ad_description
 from .ad_form_helpers import (
     SPECIAL_ATTRIBUTE_TOKEN_RE,
@@ -19,6 +21,7 @@ from .ad_form_helpers import (
     normalize_condition,
     xpath_literal,
 )
+from .ad_loading import compute_images_hash
 from .model.ad_model import (
     CARRIER_CODE_BY_OPTION,
     CARRIER_CODES_BY_SIZE,
@@ -29,7 +32,8 @@ from .model.ad_model import (
 )
 from .model.config_model import AdDefaults
 from .utils import loggers as _loggers
-from .utils.exceptions import CategoryResolutionError
+from .utils import page_scripts
+from .utils.exceptions import AdFormValidationError, CategoryResolutionError, PageScriptError
 from .utils.i18n import pluralize
 from .utils.misc import ensure
 from .utils.web_scraping_mixin import By, Element, Is, WebScrapingMixin
@@ -137,25 +141,6 @@ def _category_dialog_label_options(
     return [sorted(labels) for labels in options]
 
 
-def _category_label_tokens(label:str) -> tuple[str, ...]:
-    """Normalize category labels for matching UI wording and punctuation changes."""
-    replacements:dict[str, str | int | None] = {"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"}
-    normalized = label.casefold().translate(str.maketrans(replacements))
-    return tuple(word for word in re.findall(r"[a-z0-9]+", normalized) if word != "und")
-
-
-def _category_label_match_score(label:str, candidate:str) -> int:
-    label_tokens = _category_label_tokens(label)
-    candidate_tokens = _category_label_tokens(candidate)
-    if not label_tokens or not candidate_tokens:
-        return 0
-    if label_tokens == candidate_tokens:
-        return 3
-    if set(candidate_tokens).issubset(label_tokens):
-        return 2
-    return 0
-
-
 async def _probe_category_dialog(web:WebScrapingMixin) -> str | None:
     """Return the selector for the redesigned category dialog, if it is open."""
     for dialog_selector in _OPEN_DIALOG_SELECTORS:
@@ -166,6 +151,12 @@ async def _probe_category_dialog(web:WebScrapingMixin) -> str | None:
         if "Kategorie wählen" in dialog_text or "Choose category" in dialog_text:
             return dialog_selector
     return None
+
+
+async def _category_choice_label(web:WebScrapingMixin, button:Element) -> str:
+    """Return a dialog choice label without its sr-only suffix (", öffnet Unterkategorien")."""
+    label = str(await web.web_apply(button, page_scripts.function("category_choice_label")) or "").strip()
+    return label or await web.extract_visible_text(button)
 
 
 async def _click_category_dialog_level(
@@ -188,10 +179,10 @@ async def _click_category_dialog_level(
 
         choices:list[tuple[Element, str, int]] = []
         for button in buttons:
-            label = await web.extract_visible_text(button)
+            label = await _category_choice_label(web, button)
             if label:
                 score = max(
-                    (_category_label_match_score(label, candidate) for candidate in label_candidates),
+                    (category_picker.category_label_match_score(label, candidate) for candidate in label_candidates),
                     default = 0,
                 )
                 choices.append((button, label, score))
@@ -202,7 +193,7 @@ async def _click_category_dialog_level(
         depth == 0
         and len(offered) == 1
         and offered[0][2] == 0
-        and _category_label_tokens(offered[0][1]) in {("alle", "kategorien"), ("all", "categories")}
+        and category_picker.category_label_tokens(offered[0][1]) in {("alle", "kategorien"), ("all", "categories")}
     ):
         # Some sessions initially show only a generic entry point. Open it
         # once, then resolve the requested root against the newly visible list.
@@ -238,6 +229,11 @@ async def _set_category_in_dialog(
     if not isinstance(categories, Mapping):
         categories = {}
     label_options = _category_dialog_label_options(category, categories, product_title = product_title)
+    # The site's own labels win; the bundled names are only the fallback when the site data is missing,
+    # because they go stale whenever Kleinanzeigen renames a category.
+    for depth, site_label in (await category_picker.category_picker_labels(web, category)).items():
+        if depth < len(label_options):
+            label_options[depth] = [site_label]
     if not label_options or any(not candidates for candidates in label_options):
         raise CategoryResolutionError(
             _("Category dialog cannot resolve the configured category path '%s' to visible labels.") % category
@@ -257,8 +253,17 @@ async def _set_category_in_dialog(
         )
     except TimeoutError:
         selected_buttons = []
-    selected_labels = {await web.extract_visible_text(button) for button in selected_buttons}
+    selected_labels = {await _category_choice_label(web, button) for button in selected_buttons}
     if selected_leaf not in selected_labels:
+        if not selected_buttons:
+            # Some values (e.g. a console) now open one more level that has to be chosen; the apply
+            # button stays disabled until then.
+            further = await category_picker.dependent_picker_options(web, category)
+            if further:
+                raise CategoryResolutionError(
+                    _("Kleinanzeigen asks for one more selection under '%(category)s'. Append one of these values to the category path: %(offered)s")
+                    % {"category": category, "offered": ", ".join(value for value, _label in further)}
+                )
         raise CategoryResolutionError(
             _("Category dialog did not select the requested leaf '%s'.") % selected_leaf
         )
@@ -280,6 +285,35 @@ async def _set_category_in_dialog(
         raise TimeoutError(_("Category dialog remained open after applying '%s'.") % category)
 
 
+async def _resolve_category_text(web:WebScrapingMixin, category:str) -> str:
+    """Resolve a category written as names to its ID path using the site's own category data.
+
+    If the names are unknown, it warns with the offered values and falls back to the parent alias of the bundled names
+    (the former behavior of ad loading); without such an alias the lookup error is raised. Without site data the text is
+    returned unchanged, which ``set_category`` rejects as an unknown alias.
+    """
+    lookup_error:CategoryResolutionError | None = None
+    try:
+        resolved = await category_picker.resolve_category_text(web, category)
+    except CategoryResolutionError as error:
+        lookup_error = error
+        resolved = None
+    if resolved:
+        LOG.info("Category [%s] resolved to ID [%s]. Use the ID in the ad file to skip this lookup.", category, resolved)
+        return resolved
+
+    categories = getattr(web, "categories", {})
+    parent = category.rpartition(">")[0].strip() if ">" in category else ""
+    if isinstance(categories, Mapping) and parent and (parent_id := categories.get(parent)):
+        if lookup_error is not None:
+            LOG.warning("Category [%s] could not be resolved from the site: %s", category, lookup_error)
+        LOG.warning("Category [%s] unknown. Using category [%s] with ID [%s] instead.", category, parent, parent_id)
+        return str(parent_id)
+    if lookup_error is not None:
+        raise lookup_error
+    return category
+
+
 async def set_category(
     web:WebScrapingMixin,
     *,
@@ -292,13 +326,20 @@ async def set_category(
     Clicks through the category picker to select the configured category path,
     or verifies the auto-detected category when none is specified.
     """
-    if category and not category.split("/", 1)[0].isdigit():
+    # Stray slashes (e.g. "161/176/") would otherwise yield an empty "cat_" ID that never appears.
+    segments = [segment for segment in (category or "").split("/") if segment]
+    if category and segments and not segments[0].isdigit():
+        category = await _resolve_category_text(web, category)
+        segments = [segment for segment in category.split("/") if segment]
+    if category and not (segments and segments[0].isdigit()):
         raise CategoryResolutionError(
             _("Unknown category alias '%s'. Use a category name from categories.yaml or a numeric category path.") % category
         )
+    category = "/".join(segments)
 
     # click on something to trigger automatic category detection
     await web.web_click(By.ID, "ad-description")
+    LOG.debug("Category form layout before selection: %s", await web.page_layout_summary())
 
     is_category_auto_selected = False
     category_path_elem = await web.web_probe(By.ID, "ad-category-path")
@@ -335,6 +376,7 @@ async def set_category(
             try:
                 await web.web_click(By.ID, f"cat_{segment}")
             except TimeoutError:
+                LOG.warning("Category element 'cat_%s' not found. Page layout: %s", segment, await web.page_layout_summary())
                 if await web.web_probe(By.ID, "ad-category-picker", timeout = web.timeout("quick_dom")) is None:
                     raise
                 await resolve_category_suggestions(web, category)
@@ -445,7 +487,10 @@ async def read_city_selection_text(web:WebScrapingMixin) -> str | None:
         return None
 
     if city_element.local_name == "input":
-        live_value = await city_element.apply("(elem) => (elem.value || '').trim()")
+        try:
+            live_value = await web.web_apply(city_element, "(elem) => (elem.value || '').trim()")
+        except PageScriptError:
+            live_value = None  # fall through to the selected option and textContent
         if isinstance(live_value, str) and live_value.strip():
             return live_value
 
@@ -457,7 +502,10 @@ async def read_city_selection_text(web:WebScrapingMixin) -> str | None:
         # #ad-city-selected-option may not exist in all DOM states; fall through to textContent
         pass
 
-    live_text = await city_element.apply("(elem) => (elem.textContent || '').trim()")
+    try:
+        live_text = await web.web_apply(city_element, "(elem) => (elem.textContent || '').trim()")
+    except PageScriptError:
+        live_text = None
     if isinstance(live_text, str) and live_text.strip():
         return live_text
 
@@ -569,13 +617,24 @@ async def set_contact_location(web:WebScrapingMixin, location:str) -> None:
 
     # kleinanzeigen.de switched the city field to a read-only <input> whose
     # value is derived from the entered zip code; it is no longer a
-    # selectable combobox. When the page already prefilled a non-empty
-    # value, accept it instead of trying (and failing) to open a combobox.
-    if city_tag == "input" and "readonly" in city_attrs and selected_city:
-        LOG.info(
-            "ad-city is a <input readonly> with value '%s' (zip-derived) - accepting instead of combobox selection.",
-            selected_city,
-        )
+    # selectable combobox. The derivation happens asynchronously after the
+    # zip code is typed, so the field can transiently still show a stale
+    # value left over from a previous ad in the same browser session/tab.
+    # Wait for it to converge on the target location instead of accepting
+    # whatever non-empty value happens to be present at this instant.
+    if city_tag == "input" and "readonly" in city_attrs:
+        async def _derived_city_matches_target() -> bool:
+            current = await read_city_selection_text(web)
+            return location_matches_target(target, current)
+
+        try:
+            await web.web_await(_derived_city_matches_target, timeout = city_timeout)
+        except TimeoutError as ex:
+            stale_value = await read_city_selection_text(web)
+            raise TimeoutError(
+                _("Zip-derived city ('%s') did not converge to expected location: %s") % (stale_value, target)
+            ) from ex
+        LOG.info("ad-city is a <input readonly>, derived value converged to target '%s'.", target)
         return
 
     if city_tag != "button" or city_role != "combobox":
@@ -640,13 +699,47 @@ async def set_contact_fields(web:WebScrapingMixin, contact:Contact) -> None:
                 LOG.warning("Could not set contact phone despite visible phone field: %s", ex)
 
 
-async def fill_image_section(web:WebScrapingMixin, ad_cfg:Ad) -> None:
-    """Upload images and fill the image section of the publishing form."""
-    #############################
-    # delete previous images to ensure a clean slate
-    # (needed for MODIFY because we don't know which changed,
-    #  and as defensive cleanup when the form is pre-populated with thumbnails)
-    #############################
+async def _can_keep_existing_images(ad_cfg:Ad, existing_image_count:int) -> bool:
+    """Return ``True`` when an update can keep the images already attached to the ad.
+
+    The images are kept only when the fingerprint stored after the last
+    successful publish/update matches the current image files and the edit
+    form shows exactly as many images as are configured. In every other case
+    (no images configured, no stored fingerprint, changed or unreadable files,
+    count mismatch) the caller falls back to removing and re-uploading all images.
+    """
+    if not ad_cfg.images:
+        return False
+
+    configured_count = len(ad_cfg.images)
+    if not ad_cfg.images_hash:
+        LOG.info(" -> no image fingerprint from a previous publish/update, re-uploading all images")
+        return False
+
+    current_hash = await asyncio.to_thread(compute_images_hash, ad_cfg.images)
+    if current_hash != ad_cfg.images_hash:
+        LOG.info(" -> images changed since the last publish/update, re-uploading all images")
+        return False
+
+    if existing_image_count != configured_count:
+        LOG.info(
+            " -> edit form shows %d image(s) but %d are configured, re-uploading all images",
+            existing_image_count,
+            configured_count,
+        )
+        return False
+
+    LOG.info(" -> images unchanged since the last publish/update, keeping %d image(s) already online", existing_image_count)
+    return True
+
+
+async def fill_image_section(web:WebScrapingMixin, ad_cfg:Ad, *, mode:AdUpdateStrategy) -> None:
+    """Upload images and fill the image section of the publishing form.
+
+    In MODIFY mode the images already attached to the ad are kept when they did
+    not change since the last successful publish/update (see
+    :func:`_can_keep_existing_images`); otherwise all images are replaced.
+    """
     remove_button_selector = "button[aria-label='Bild entfernen']"
     hidden_marker_selector = "input[name^='adImages'][name$='.url']"
     quick_dom = web.timeout("quick_dom")
@@ -658,6 +751,14 @@ async def fill_image_section(web:WebScrapingMixin, ad_cfg:Ad) -> None:
     except TimeoutError:
         existing_image_count = 0
 
+    if mode == AdUpdateStrategy.MODIFY and await _can_keep_existing_images(ad_cfg, existing_image_count):
+        return
+
+    #############################
+    # delete previous images to ensure a clean slate
+    # (needed for MODIFY when the images changed or their state is unknown,
+    #  and as defensive cleanup when the form is pre-populated with thumbnails)
+    #############################
     if existing_image_count:
         for idx in range(existing_image_count):
             remove_btn = await web.web_probe(By.CSS_SELECTOR, remove_button_selector, timeout = quick_dom)
@@ -671,14 +772,42 @@ async def fill_image_section(web:WebScrapingMixin, ad_cfg:Ad) -> None:
             await web.web_sleep(300, 500)
 
     if removed_count > 0:
-        LOG.info(" -> removed %d existing image(s) before upload", removed_count)
-        # Let async DOM updates settle before capturing hidden-marker baseline
+        # A click is not proof of removal: the marker may still hold the old URL (issue #1418).
+        # Re-read the markers and use that verified state as the upload baseline.
         await web.web_sleep(200, 350)
+        try:
+            remaining_markers = await web._web_find_all_once(By.CSS_SELECTOR, hidden_marker_selector, quick_dom)  # noqa: SLF001 - WebScrapingMixin fast marker probe
+            verified_count = sum(1 for marker in remaining_markers if get_marker_value(marker))
+        except TimeoutError:
+            LOG.warning(" -> could not verify image removals after cleanup; assuming the previous images are still attached")
+            verified_count = existing_image_count
+        if verified_count:
+            LOG.warning(
+                " -> %d existing image marker(s) survived removal; treating the current form state as the baseline",
+                verified_count,
+            )
+        else:
+            LOG.info(" -> removed %d existing image(s) before upload", removed_count)
+    else:
+        LOG.debug(" -> no pre-existing images found before upload")
 
     #############################
     # upload images
     #############################
     await upload_images(web, ad_cfg)
+
+
+async def count_processed_markers(
+    web:WebScrapingMixin,
+    hidden_marker_selector:str,
+    quick_dom_timeout:float,
+) -> tuple[int, list[Element]]:
+    """Return the number of populated image markers and the raw marker elements."""
+    try:
+        markers = await web._web_find_all_once(By.CSS_SELECTOR, hidden_marker_selector, quick_dom_timeout)  # noqa: SLF001 - WebScrapingMixin fast marker probe
+    except TimeoutError:
+        return 0, []
+    return sum(1 for marker in markers if get_marker_value(marker)), markers
 
 
 async def upload_images(web:WebScrapingMixin, ad_cfg:Ad) -> None:
@@ -691,12 +820,7 @@ async def upload_images(web:WebScrapingMixin, ad_cfg:Ad) -> None:
     quick_dom_timeout = web.timeout("quick_dom")
 
     # Capture marker baseline before this upload attempt to avoid counting stale values
-    baseline_marker_count = 0
-    try:
-        baseline_markers = await web._web_find_all_once(By.CSS_SELECTOR, hidden_marker_selector, quick_dom_timeout)  # noqa: SLF001 - WebScrapingMixin fast marker probe
-        baseline_marker_count = sum(1 for marker in baseline_markers if get_marker_value(marker))
-    except TimeoutError:
-        baseline_marker_count = 0
+    baseline_marker_count, _baseline_marker_elements = await count_processed_markers(web, hidden_marker_selector, quick_dom_timeout)
 
     if baseline_marker_count:
         LOG.debug(" -> detected %d pre-existing image marker(s) before upload", baseline_marker_count)
@@ -713,14 +837,9 @@ async def upload_images(web:WebScrapingMixin, ad_cfg:Ad) -> None:
     LOG.info(" -> waiting for %s to be processed...", pluralize("image", ad_cfg.images))
 
     async def count_processed_images() -> int:
-        """Count the number of processed thumbnail images on the form."""
-        try:
-            markers = await web._web_find_all_once(By.CSS_SELECTOR, hidden_marker_selector, quick_dom_timeout)  # noqa: SLF001 - WebScrapingMixin fast marker probe
-            marker_count = sum(1 for marker in markers if get_marker_value(marker))
-        except TimeoutError:
-            marker_count = 0
-
-        return max(0, marker_count - baseline_marker_count)
+        """Count markers populated by this upload, ignoring leftovers the cleanup could not clear."""
+        current_count, _markers = await count_processed_markers(web, hidden_marker_selector, quick_dom_timeout)
+        return max(0, current_count - baseline_marker_count)
 
     async def check_thumbnails_uploaded() -> bool:
         """Check whether all uploaded thumbnails have finished processing."""
@@ -732,11 +851,18 @@ async def upload_images(web:WebScrapingMixin, ad_cfg:Ad) -> None:
     try:
         await web.web_await(check_thumbnails_uploaded, timeout = web.timeout("image_upload"), timeout_error_message = _("Image upload timeout exceeded"))
     except TimeoutError as ex:
-        # Get current count for better error message
-        current_count = await count_processed_images()
+        # Count the markers now; baseline_marker_elements is the pre-upload state, not the timeout state.
+        current_count, populated_markers = await count_processed_markers(web, hidden_marker_selector, quick_dom_timeout)
         raise TimeoutError(
-            _("Not all images were uploaded within timeout. Expected %(expected)d, found %(found)d processed images.")
-            % {"expected": expected_count, "found": current_count}
+            _(
+                "Not all images were uploaded within timeout. Expected %(expected)d, found %(found)d processed images. "
+                "The form currently shows %(form)d populated image marker(s)."
+            )
+            % {
+                "expected": expected_count,
+                "found": max(0, current_count - baseline_marker_count),
+                "form": len(populated_markers),
+            }
         ) from ex
 
     LOG.info(" -> all images uploaded successfully")
@@ -813,100 +939,9 @@ async def _select_button_combobox(web:WebScrapingMixin, elem_id:str, value:str) 
     association, and finally falls back to visible document-level
     portal candidates with aria-labelledby matching.
     """
-    js_elem_id = json.dumps(elem_id)
-    js_value = json.dumps(value)
     # Use web.timeout("quick_dom") as the JS-side polling budget, converted to milliseconds.
     poll_deadline_ms = int(web.timeout("quick_dom") * 1000)
-    status = await web.web_execute(f"""(async function() {{
-    var btn = document.getElementById({js_elem_id});
-    if (!btn) return {{ok:false, reason:'button_not_found'}};
-    btn.dispatchEvent(new PointerEvent('pointerdown',{{bubbles:true,cancelable:true}}));
-    btn.dispatchEvent(new MouseEvent('mousedown',{{bubbles:true,cancelable:true}}));
-    btn.dispatchEvent(new MouseEvent('mouseup',{{bubbles:true,cancelable:true}}));
-    btn.dispatchEvent(new MouseEvent('click',{{bubbles:true,cancelable:true}}));
-    var listbox = null;
-    var options = null;
-    var pollDeadline = Date.now() + {poll_deadline_ms};
-    while (Date.now() < pollDeadline) {{
-        await new Promise(function(r){{setTimeout(r,20);}});
-        var candidate = document.getElementById({js_elem_id}+'-menu');
-        if (!candidate && btn.parentElement) {{
-            candidate = btn.parentElement.querySelector('[role="listbox"]');
-        }}
-        if (!candidate && btn.parentElement) {{
-            var m = btn.parentElement.querySelector('[role="menu"]');
-            if (m) candidate = m;
-        }}
-        /* Headless UI / React portals: try aria-controls/owns association first,
-           then visible document-level portal candidates with aria-labelledby. */
-        if (!candidate && btn.getAttribute) {{
-            var controlledId = btn.getAttribute('aria-controls');
-            if (controlledId) {{
-                candidate = document.getElementById(controlledId);
-            }}
-        }}
-        if (!candidate && btn.getAttribute) {{
-            var ownedId = btn.getAttribute('aria-owns');
-            if (ownedId) {{
-                candidate = document.getElementById(ownedId);
-            }}
-        }}
-        if (!candidate) {{
-            var portalCandidates = document.querySelectorAll('[role="listbox"],[role="menu"]');
-            for (var p = 0; p < portalCandidates.length; p++) {{
-                var pc = portalCandidates[p];
-                var rect = pc.getBoundingClientRect();
-                if (rect.width > 0 && rect.height > 0) {{
-                    var labelledby = pc.getAttribute('aria-labelledby');
-                    if (!labelledby || labelledby === btn.id) {{
-                        candidate = pc;
-                        break;
-                    }}
-                }}
-            }}
-        }}
-        if (candidate) {{
-            options = Array.from(candidate.querySelectorAll('[role="option"]'));
-            if (options.length > 0) break;
-        }}
-    }}
-    if (!options || options.length === 0) {{
-        return {{ok:false, reason:'no_options_after_opening', options:[]}};
-    }}
-    var optionInfo = options.map(function(o){{return o.textContent ? o.textContent.replace(/\\s+/g,' ').trim() : '';}});
-    var fiberKey = Object.keys(btn).find(function(k){{return k.startsWith('__reactFiber');}});
-    if (fiberKey) {{
-        var fiber = btn[fiberKey];
-        for (var j = 0; j < 20 && fiber; j++, fiber = fiber.return) {{
-            if (fiber.memoizedProps && fiber.memoizedProps.options) {{
-                var opts = fiber.memoizedProps.options;
-                for (var k = 0; k < opts.length; k++) {{
-                    if (opts[k].value === {js_value} && options[k]) {{
-                        options[k].click();
-                        return {{ok:true}};
-                    }}
-                }}
-                break;
-            }}
-        }}
-    }}
-    for (var k = 0; k < options.length; k++) {{
-        var o = options[k];
-        if (o.getAttribute('value') === {js_value} ||
-            o.getAttribute('data-value') === {js_value} ||
-            o.getAttribute('aria-label') === {js_value} ||
-            o.getAttribute('title') === {js_value}) {{
-            o.click();
-            return {{ok:true}};
-        }}
-        var text = (o.textContent || '').replace(/\\s+/g,' ').trim().toLowerCase();
-        if (text === ({js_value}+'').replace(/\\s+/g,' ').trim().toLowerCase()) {{
-            o.click();
-            return {{ok:true}};
-        }}
-    }}
-    return {{ok:false, reason:'option_not_found', requested:{js_value}, options:optionInfo}};
-}})()""")
+    status = await web.web_execute(page_scripts.call("select_button_combobox", elem_id, value, poll_deadline_ms))
     if not isinstance(status, dict) or not status.get("ok"):
         observed = status.get("options", []) if isinstance(status, dict) else []
         reason_code = status.get("reason", "unknown") if isinstance(status, dict) else "unknown"
@@ -1042,7 +1077,18 @@ async def _set_configured_shipping_options(
         await web.web_sleep(500, 800)
     except TimeoutError as ex:
         LOG.debug("Shipping enabled toggle not found before options dialog: %s", ex)
-    await web.web_click(By.ID, "ad-shipping-options")
+    try:
+        await web.web_click(By.ID, "ad-shipping-options")
+    except TimeoutError as ex:
+        # Some categories (e.g. services like 210/280) render no shipping fieldset at all.
+        # Retrying can't fix that, the ad's category or shipping_type has to change.
+        # Probe with the full default timeout so a slow-rendering page isn't mistaken for a category without shipping.
+        if await web.web_probe(By.ID, "ad-shipping-enabled", timeout = web.timeout("default")) is None:
+            raise AdFormValidationError(
+                _("Category '%s' does not offer shipping. Choose a category with shipping or set shipping_type: PICKUP.")
+                % ad_cfg.category
+            ) from ex
+        raise
 
     await _open_shipping_size_selection(web, short_timeout)
     await set_shipping_options(web, ad_cfg, mode)
@@ -1178,7 +1224,9 @@ async def set_shipping_options(web:WebScrapingMixin, ad_cfg:Ad, mode:AdUpdateStr
         LOG.debug("Using state-based shipping option sync for mode '%s'", mode)
         LOG.debug("Processing %d packages for size '%s'", len(all_codes_for_size), shipping_size)
 
-        for carrier_code in all_codes_for_size:
+        # Select wanted carriers before deselecting unwanted ones: the redesigned dialog
+        # clears its carrier list as soon as no carrier is selected.
+        for carrier_code in sorted(all_codes_for_size, key = lambda code: code not in wanted_codes):
             checkbox = await _find_in_dialog(
                 web,
                 f'input[type="checkbox"][value="{carrier_code}"]',
@@ -1222,25 +1270,7 @@ async def _set_condition(web:WebScrapingMixin, condition_value:str) -> bool:
     # <label for*=".condition"> — they share a common ancestor div.
     # nodriver CSS doesn't support ::has() or complex sibling combinators reliably,
     # so use JS to locate the trigger.
-    trigger_info = await web.web_execute("""
-    (() => {
-        const labels = document.querySelectorAll('label[for*=".condition"]');
-        for (const lbl of labels) {
-            // Walk up to find a common ancestor, then search for the button within it
-            let ancestor = lbl.parentElement;
-            for (let depth = 0; depth < 5 && ancestor; depth++) {
-                const btn = ancestor.querySelector('button[aria-haspopup="dialog"], button[aria-haspopup="true"]');
-                if (btn) {
-                    // The redesigned trigger has no id; mark it so Python clicks this exact button.
-                    btn.setAttribute('data-kab-condition-trigger', '');
-                    return JSON.stringify({found: true, id: btn.id || '', ariaControls: btn.getAttribute('aria-controls') || ''});
-                }
-                ancestor = ancestor.parentElement;
-            }
-        }
-        return JSON.stringify({found: false});
-    })()
-    """)
+    trigger_info = await web.web_execute(page_scripts.call("condition_dialog_trigger"))
 
     try:
         ti = json.loads(trigger_info) if isinstance(trigger_info, str) else {}
@@ -1276,14 +1306,16 @@ async def _set_condition(web:WebScrapingMixin, condition_value:str) -> bool:
         candidate_values.append(legacy_value)
 
     try:
-        # Click the trigger located above: by id if it has one, otherwise by the marker
-        # attribute the JS set. Never fall back to the first aria-haspopup button on the
-        # page - that is "Fototipps", whose photo-tips dialog has no condition radios.
+        # Click the trigger button via JS (we located it above but need the actual element).
+        # Use its ID when available; otherwise use the marker on the located button.
         if trigger_id:
             trigger_btn = await web.web_find(By.ID, trigger_id, timeout = short_timeout)
+            await trigger_btn.click()
         else:
-            trigger_btn = await web.web_find(By.CSS_SELECTOR, "button[data-kab-condition-trigger]", timeout = short_timeout)
-        await trigger_btn.click()
+            hp_btn = await web.web_probe(By.CSS_SELECTOR, 'button[data-kab-condition-trigger="true"]', timeout = short_timeout)
+            if hp_btn is None:
+                raise TimeoutError(_("Condition dialog trigger button not found"))
+            await hp_btn.click()
 
         # Wait for dialog to open (CSS selector — redesign-safe).
         # Probe both native <dialog open> and ARIA [role="dialog"] variants.
@@ -1673,4 +1705,4 @@ async def fill_ad_form(
 
     await set_contact_fields(web, ad_cfg.contact)
 
-    await fill_image_section(web, ad_cfg)
+    await fill_image_section(web, ad_cfg, mode = mode)

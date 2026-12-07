@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from kleinanzeigen_bot.ad_loading import (
     check_ad_changed,
     check_ad_republication,
+    compute_images_hash,
     discover_ad_files,
     is_valid_ads_selector,
     load_ads,
@@ -194,13 +195,14 @@ class TestResolveAdCategory:
         resolve_ad_category(ad_cfg, categories)
         assert ad_cfg.category == "unknown"
 
-    def test_parent_fallback(self, base_ad_config:dict[str, Any]) -> None:
+    def test_unknown_child_of_known_alias_is_left_for_live_resolution(self, base_ad_config:dict[str, Any]) -> None:
+        """The publishing form resolves it from the site; the parent alias is only its fallback."""
         ad_cfg = Ad.model_validate(base_ad_config | {"category": "garten > blumen"})
         categories = {"garten": "123"}
         resolve_ad_category(ad_cfg, categories)
-        assert ad_cfg.category == "123"
+        assert ad_cfg.category == "garten > blumen"
 
-    def test_parent_fallback_unknown_parent_unchanged(self, base_ad_config:dict[str, Any]) -> None:
+    def test_unknown_parent_unchanged(self, base_ad_config:dict[str, Any]) -> None:
         ad_cfg = Ad.model_validate(base_ad_config | {"category": "foo > bar"})
         categories = {"garten": "123"}
         resolve_ad_category(ad_cfg, categories)
@@ -248,6 +250,69 @@ class TestResolveAdImages:
 
         with pytest.raises(AssertionError, match = "Unsupported image file type"):
             resolve_ad_images(str(ad_file), ["*.bmp"])
+
+
+# --------------------------------------------------------------------------- #
+# compute_images_hash
+# --------------------------------------------------------------------------- #
+
+
+class TestComputeImagesHash:
+    """Focused tests for compute_images_hash."""
+
+    @staticmethod
+    def _write_images(tmp_path:Path) -> tuple[str, str]:
+        image_a = tmp_path / "a.jpg"
+        image_b = tmp_path / "b.jpg"
+        image_a.write_bytes(b"image-a")
+        image_b.write_bytes(b"image-b")
+        return str(image_a), str(image_b)
+
+    @pytest.mark.parametrize("images", [None, []])
+    def test_no_images_returns_none(self, images:list[str] | None) -> None:
+        assert compute_images_hash(images) is None
+
+    def test_is_stable_for_same_files(self, tmp_path:Path) -> None:
+        image_a, image_b = self._write_images(tmp_path)
+
+        first = compute_images_hash([image_a, image_b])
+
+        assert first is not None
+        assert compute_images_hash([image_a, image_b]) == first
+
+    def test_ignores_paths(self, tmp_path:Path) -> None:
+        """Renaming or moving a file must keep the fingerprint (e.g. local path renaming after a new ad ID)."""
+        image_a, image_b = self._write_images(tmp_path)
+        before = compute_images_hash([image_a, image_b])
+
+        renamed_a = tmp_path / "renamed" / "first.jpg"
+        renamed_a.parent.mkdir()
+        Path(image_a).rename(renamed_a)
+
+        assert compute_images_hash([str(renamed_a), image_b]) == before
+
+    def test_order_changes_hash(self, tmp_path:Path) -> None:
+        image_a, image_b = self._write_images(tmp_path)
+
+        assert compute_images_hash([image_a, image_b]) != compute_images_hash([image_b, image_a])
+
+    def test_content_change_changes_hash(self, tmp_path:Path) -> None:
+        image_a, image_b = self._write_images(tmp_path)
+        before = compute_images_hash([image_a, image_b])
+
+        Path(image_b).write_bytes(b"image-b-edited")
+
+        assert compute_images_hash([image_a, image_b]) != before
+
+    def test_added_or_removed_image_changes_hash(self, tmp_path:Path) -> None:
+        image_a, image_b = self._write_images(tmp_path)
+
+        assert compute_images_hash([image_a]) != compute_images_hash([image_a, image_b])
+
+    def test_unreadable_file_returns_none(self, tmp_path:Path) -> None:
+        image_a, _image_b = self._write_images(tmp_path)
+
+        assert compute_images_hash([image_a, str(tmp_path / "missing.jpg")]) is None
 
 
 # --------------------------------------------------------------------------- #
@@ -778,10 +843,23 @@ def test_load_ads_with_numeric_ids_includes_only_specified(
             assert ads[0][1].id == 101
 
 
-def test_load_ads_skips_inactive_before_numeric_id(
-    base_ad_config:dict[str, Any], test_bot_config:Config
+@pytest.mark.parametrize(
+    ("command", "selector", "expected"),
+    [
+        ("publish", "101", 0),
+        ("update", "101", 0),
+        ("delete", "101", 1),
+        ("extend", "101", 1),
+        ("reserve", "101", 1),
+        ("activate", "101", 1),
+        ("delete", "all", 0),
+        ("delete", "due", 0),
+    ],
+)
+def test_load_ads_inactive_handling_by_command(
+    base_ad_config:dict[str, Any], test_bot_config:Config, command:str, selector:str, expected:int
 ) -> None:
-    """Inactive ads are skipped even when their numeric ID matches the selector."""
+    """Keywords skip inactive ads; explicit IDs only override ``active`` for commands acting on online ads."""
     ad_defaults = test_bot_config.with_values({"ad_defaults": {"description": {"prefix": "", "suffix": ""}}}).ad_defaults
 
     inactive_ad = Ad.model_validate(base_ad_config | {
@@ -803,11 +881,10 @@ def test_load_ads_skips_inactive_before_numeric_id(
                 ad_file_patterns = ["ads/*.yaml"],
                 ad_defaults = ad_defaults,
                 categories = {},
-                ads_selector = "101",
-                command = "publish",
+                ads_selector = selector,
+                command = command,
             )
-            # Inactive check happens before numeric ID filtering
-            assert len(ads) == 0
+            assert len(ads) == expected
 
 
 def test_skipped_ads_do_not_validate_description_or_images(

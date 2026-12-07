@@ -68,6 +68,25 @@ class ParsedArgs:
     message_text:str | None = None
     reply_after:str | None = None
     reply_settle_seconds:int = 0
+    category_arg:str | None = None
+
+
+def _restore_library_path_for_subprocesses() -> None:
+    """Undo PyInstaller's ``LD_LIBRARY_PATH`` override so child processes use the system libraries.
+
+    The frozen Linux binary points ``LD_LIBRARY_PATH`` at its bundled libraries. Child processes
+    inherit it, so a browser launched through a wrapper (e.g. ``flatpak run``) loads the bundled,
+    older libssl and fails before Chrome starts ("version `OPENSSL_3.4.0' not found"), which
+    surfaces only as "Failed to connect to browser". PyInstaller keeps the original value in
+    ``LD_LIBRARY_PATH_ORIG``. The running process is unaffected: glibc reads the variable at startup.
+    """
+    if not is_frozen() or not sys.platform.startswith("linux"):
+        return
+    original = os.environ.get("LD_LIBRARY_PATH_ORIG")
+    if original is None:
+        os.environ.pop("LD_LIBRARY_PATH", None)
+    else:
+        os.environ["LD_LIBRARY_PATH"] = original
 
 
 def _warn_unpatched_nodriver() -> None:
@@ -138,12 +157,14 @@ def help_text(*, executable:str | None = None, language:str | None = None) -> st
 
             Befehle:
               publish  - (Wieder-)Veröffentlicht Anzeigen
+              draft    - Speichert neue Anzeigen als Entwurf, ohne sie zu veröffentlichen
               verify   - Überprüft die Konfigurationsdateien und Ad-Integrität
               delete   - Löscht Anzeigen
               update   - Aktualisiert bestehende Anzeigen
               extend   - Verlängert Anzeigen im 8-Tage-Zeitfenster (behält Beobachter/Interessenten bei und zählt nicht zum monatlichen Anzeigenkontingent)
               reserve  - Reserviert Anzeigen: nimmt sie aus der Suche, behält aber ID, Alter, Aufrufe und Beobachter/Interessenten
               activate - Aktiviert reservierte Anzeigen wieder
+              login    - Öffnet einen sichtbaren Browser für manuelle Anmeldung und Geräteverifizierung
               download - Lädt eine oder mehrere Anzeigen herunter
               update-check - Prüft auf verfügbare Updates
               update-content-hash - Berechnet den content_hash aller Anzeigen anhand der aktuellen ad_defaults neu;
@@ -158,6 +179,10 @@ def help_text(*, executable:str | None = None, language:str | None = None) -> st
               stats    - Speichert Aufrufe, Beobachter und Preis aller veröffentlichten Anzeigen als Verlauf (ändert nichts)
               ads-probe - Zeichnet die Netzwerkaufrufe der Anzeigenübersicht auf, z. B. Aufrufe/Beobachter (Diagnose, ändert nichts)
               status   - Zeigt Anzeigenstatus und APR-Vorschau an
+              list     - Zeigt aktuelle Online-Anzeigen mit ID, Titel, Status und Ablaufdatum an
+              fields   - Zeigt die Felder einer Kategorie (Schlüssel, Pflichtfeld, Optionen) als JSON an, ohne etwas zu veröffentlichen
+              sync-status - Übernimmt Online-Status und Ablaufdatum der Anzeigen in die lokalen Anzeigendateien
+                            (ändert online nichts und lässt alle anderen lokalen Einstellungen unverändert)
               --
               help     - Zeigt diese Hilfe an (Standardbefehl)
               version  - Zeigt die Version der Anwendung an
@@ -172,10 +197,13 @@ def help_text(*, executable:str | None = None, language:str | None = None) -> st
                     * <id(s)>: Gibt eine oder mehrere Anzeigen-IDs an, die veröffentlicht werden sollen, z. B. "--ads=1,2,3", ignoriert republication_interval
                     * Kombinationen: Sie können mehrere Selektoren mit Kommas kombinieren, z. B. "--ads=changed,due" um sowohl geänderte als auch
                       fällige Anzeigen zu veröffentlichen
-              --ads=all|new|<id(s)> (download) - Gibt an, welche Anzeigen heruntergeladen werden sollen (STANDARD: new)
+              --ads=new (draft) - Speichert neue Anzeigen (ohne ID) als Entwurf (STANDARD: new). Die Anzeigen-YAML bleibt unverändert,
+                    daher legt jeder Lauf einen neuen Entwurf an: Wird draft zweimal für dieselbe Anzeige ausgeführt, entsteht ein doppelter Entwurf.
+              --ads=all|new|drafts|<id(s)> (download) - Gibt an, welche Anzeigen heruntergeladen werden sollen (STANDARD: new)
                     Mögliche Werte:
                     * all: Lädt alle Anzeigen aus Ihrem Profil herunter
                     * new: Lädt Anzeigen aus Ihrem Profil herunter, die lokal noch nicht gespeichert sind
+                    * drafts: Speichert Online-Entwürfe (z. B. aus der App) als *.yaml.draft-Dateien unter "drafts/" im Download-Verzeichnis
                     * <id(s)>: Gibt eine oder mehrere Anzeigen-IDs zum Herunterladen an, z. B. "--ads=1,2,3"
               --ads=all|changed|<id(s)> (update) - Gibt an, welche Anzeigen aktualisiert werden sollen (STANDARD: changed)
                     Mögliche Werte:
@@ -192,6 +220,17 @@ def help_text(*, executable:str | None = None, language:str | None = None) -> st
                     * all: Stellt alle passenden Anzeigen um
                     * <id(s)>: Gibt bestimmte Anzeigen-IDs an, z. B. "--ads=1,2,3"
                     * Hinweis: Anzeigen, die bereits im Zielzustand sind, werden übersprungen.
+              --ads=all|<id(s)> (sync-status) - Gibt an, welche lokalen Anzeigen abgeglichen werden sollen (STANDARD: all)
+                    Mögliche Werte:
+                    * all: Gleicht alle lokalen Anzeigen mit ID ab und meldet Online-Anzeigen ohne lokale Datei
+                    * <id(s)>: Gibt bestimmte Anzeigen-IDs an, z. B. "--ads=1,2,3"
+              --ads=all|due|online-all|<id(s)> (delete) - Gibt an, welche Anzeigen gelöscht werden sollen (ERFORDERLICH)
+                    Mögliche Werte:
+                    * all: Löscht alle Anzeigen aus den lokalen Anzeigen-Dateien
+                    * due: Löscht alle Anzeigen, deren republication_interval abgelaufen ist
+                    * online-all: Löscht alle Anzeigen, die Ihr Konto online listet, unabhängig von den lokalen Dateien
+                    * <id(s)>: Gibt bestimmte Anzeigen-IDs an, z. B. "--ads=1,2,3"
+              --category=<Name oder Pfad> (fields) - Kategorie, deren Felder angezeigt werden, z. B. "210/217/zubehoer" (ERFORDERLICH)
               --unread (messages) - Lädt den Verlauf nur für Unterhaltungen mit ungelesenen Nachrichten
               --conversation=<ID> (reply, mark-read) - ID der Unterhaltung; immer explizit anzugeben
               --text=<TEXT> (reply) - Text der Antwort. Enthält er etwas, das wie eine Telefonnummer aussieht,
@@ -222,12 +261,14 @@ def help_text(*, executable:str | None = None, language:str | None = None) -> st
 
         Commands:
           publish  - (re-)publishes ads
+          draft    - saves new ads as drafts without publishing them
           verify   - verifies the configuration files and ad integrity
           delete   - deletes ads
           update   - updates published ads
           extend   - extends ads within the 8-day window before expiry (keeps watchers/savers and does not count towards the monthly ad quota)
           reserve  - reserves ads: removes them from search results while keeping the ad ID, age, view count and watchers/savers
           activate - re-activates reserved ads
+          login    - opens a visible browser for manual login and device verification
           download - downloads one or multiple ads
           update-check - checks for available updates
           update-content-hash – recalculates each ad's content_hash based on the current ad_defaults;
@@ -241,6 +282,10 @@ def help_text(*, executable:str | None = None, language:str | None = None) -> st
           stats    - records views, watchers and price of all published ads to a history file (changes nothing)
           ads-probe - records the network calls made by the ad overview, e.g. views/watchers (diagnostic, changes nothing)
           status   - shows ad status and APR preview details
+          list     - lists current online ads with ID, title, state, and expiry date
+          fields   - prints the fields of a category (key, required flag, options) as JSON without publishing anything
+          sync-status - writes the online state and expiry date of your ads to the local ad files
+                        (changes nothing online and keeps all other local settings)
           --
           help     - displays this help (default command)
           version  - displays the application version
@@ -254,10 +299,13 @@ def help_text(*, executable:str | None = None, language:str | None = None) -> st
                 * changed: only publish ads that have been modified since last publication
                 * <id(s)>: provide one or several ads by ID to (re-)publish, like e.g. "--ads=1,2,3" ignoring republication_interval
                 * Combinations: You can combine multiple selectors with commas, e.g. "--ads=changed,due" to publish both changed and due ads
-          --ads=all|new|<id(s)> (download) - specifies which ads to download (DEFAULT: new)
+          --ads=new (draft) - saves new ads (without id) as drafts (DEFAULT: new). The ad YAML is not modified,
+                so every run creates a new draft: running draft twice for the same ad creates a duplicate draft.
+          --ads=all|new|drafts|<id(s)> (download) - specifies which ads to download (DEFAULT: new)
                 Possible values:
                 * all: downloads all ads from your profile
                 * new: downloads ads from your profile that are not locally saved yet
+                * drafts: saves online drafts (e.g. from the mobile app) as *.yaml.draft files below "drafts/" in the download directory
                 * <id(s)>: provide one or several ads by ID to download, like e.g. "--ads=1,2,3"
           --ads=all|changed|<id(s)> (update) - specifies which ads to update (DEFAULT: changed)
                 Possible values:
@@ -274,6 +322,17 @@ def help_text(*, executable:str | None = None, language:str | None = None) -> st
                 * all: switch all eligible ads
                 * <id(s)>: specify ad IDs, e.g. "--ads=1,2,3"
                 * Note: ads already in the target state are skipped.
+          --ads=all|<id(s)> (sync-status) - specifies which local ads to synchronize (DEFAULT: all)
+                Possible values:
+                * all: synchronize all local ads that have an ID and report online ads without a local file
+                * <id(s)>: specify ad IDs, e.g. "--ads=1,2,3"
+          --ads=all|due|online-all|<id(s)> (delete) - specifies which ads to delete (REQUIRED)
+                Possible values:
+                * all: delete all ads from your local ad files
+                * due: delete all ads whose republication_interval has elapsed
+                * online-all: delete all ads your account lists online, regardless of local files
+                * <id(s)>: specify ad IDs to delete, e.g. "--ads=1,2,3"
+          --category=<name or path> (fields) - category whose fields are printed, e.g. "210/217/zubehoer" or a name from categories.yaml (REQUIRED)
           --unread (messages) - only fetch the history of conversations with unread messages
           --conversation=<ID> (reply, mark-read) - id of the conversation; always required explicitly
           --text=<TEXT> (reply) - the reply text. Refused if it looks like it contains a phone number
@@ -322,7 +381,7 @@ def parse_args(args:Sequence[str]) -> ParsedArgs:
             list(args)[1:],
             "hv",
             [
-                "after=", "ads=", "config=", "force", "help", "include-raw-bodies", "keep-old", "logfile=", "lang=",
+                "after=", "ads=", "category=", "config=", "force", "help", "include-raw-bodies", "keep-old", "logfile=", "lang=",
                 "conversation=", "conversations=", "preserve-local-settings", "settle=", "text=", "unread", "verbose", "watch=",
                 "workspace-mode=",
             ],
@@ -352,6 +411,8 @@ def parse_args(args:Sequence[str]) -> ParsedArgs:
             case "--ads":
                 parsed.ads_selector = value.strip().lower()
                 parsed.ads_selector_explicit = True
+            case "--category":
+                parsed.category_arg = value.strip()
             case "--force":
                 parsed.ads_selector = "all"
                 parsed.ads_selector_explicit = True
@@ -419,6 +480,7 @@ def main(args:Sequence[str]) -> None:
         )  # [1:] removes the first empty blank line
 
     _loggers.configure_console_logging()
+    _restore_library_path_for_subprocesses()
     _warn_unpatched_nodriver()
     signal.signal(signal.SIGINT, _error_handlers.on_sigint)
     atexit.register(_loggers.flush_all_handlers)
